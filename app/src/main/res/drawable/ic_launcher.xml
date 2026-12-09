@@ -1,16 +1,51 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- CTH Remote Support logo (v3.0.0): deep-navy rounded badge, emerald
+     phone glyph, signal arcs, amber bolt, white remote cursor.
+     Used as pre-adaptive fallback icon and matching in-app header badge. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
     <path
-        android:fillColor="#0D0E26"
-        android:pathData="M0,0h108v108h-108z" />
+        android:fillColor="#0A1030"
+        android:pathData="M22,6h64a16,16 0,0 1,16 16v64a16,16 0,0 1,-16 16h-64a16,16 0,0 1,-16 -16v-64a16,16 0,0 1,16 -16z" />
+    <path
+        android:fillColor="#10245C"
+        android:pathData="M6,86 L102,30 L102,86a16,16 0,0 1,-16 16h-64a16,16 0,0 1,-16 -16z" />
+    <path
+        android:fillColor="#0E3B4D"
+        android:pathData="M54,54m-38,0a38,38 0,1 1,76 0a38,38 0,1 1,-76 0" />
+    <path
+        android:fillColor="#0B2A44"
+        android:pathData="M54,54m-30,0a30,30 0,1 1,60 0a30,30 0,1 1,-60 0" />
+    <path
+        android:fillColor="#0D2B4A"
+        android:strokeColor="#00E5A0"
+        android:strokeWidth="4.5"
+        android:pathData="M42,26h24a7,7 0,0 1,7 7v42a7,7 0,0 1,-7 7h-24a7,7 0,0 1,-7 -7v-42a7,7 0,0 1,7 -7z" />
+    <path
+        android:fillColor="#14507A"
+        android:pathData="M40,33h28v22l-28,14z" />
     <path
         android:fillColor="#00E5A0"
-        android:pathData="M30,22h48a8,8 0,0 1,8 8v48a8,8 0,0 1,-8 8h-48a8,8 0,0 1,-8 -8v-48a8,8 0,0 1,8 -8zM34,34v32h40v-32z" />
+        android:pathData="M54,77m-2.2,0a2.2,2.2 0,1 1,4.4 0a2.2,2.2 0,1 1,-4.4 0" />
     <path
-        android:fillColor="#FFD54F"
-        android:pathData="M58,40 L44,58h10 L50,72 L66,52h-11z" />
+        android:fillColor="#FFC400"
+        android:pathData="M57.5,36 L45,55h7.5 L49,69 L63,48.5h-8z" />
+    <path
+        android:fillColor="#00E5A0"
+        android:pathData="M76,30a10,10 0,0 1,7 7l-3.4,1.6a6.6,6.6 0,0 0,-4.6 -4.6z" />
+    <path
+        android:fillColor="#00C2FF"
+        android:pathData="M76,22.5a17.5,17.5 0,0 1,12.5 12.5l-3.4,1.6a14,14 0,0 0,-10.7 -10.7z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M75,37m-2.4,0a2.4,2.4 0,1 1,4.8 0a2.4,2.4 0,1 1,-4.8 0" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:strokeColor="#0A1030"
+        android:strokeWidth="1.6"
+        android:strokeLineJoin="round"
+        android:pathData="M66,66 L84,76 L76.5,78.5 L80,86 L76,88 L72.5,80.5 L66,85z" />
 </vector>

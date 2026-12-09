@@ -1,10 +1,12 @@
-# CTH Remote Support v2.3.0 — সহজ রিমোট সাহায্য
+# CTH Remote Support v3.0.0 Pro — সহজ রিমোট সাহায্য + রিমোট জব
 
-বয়স্ক মানুষের জন্য সহজ করে বানানো: বাসার ফোনে টাইপ করতে হয় না, শুধু বড় বাটনে চাপ।
+বয়স্ক মানুষের জন্য সহজ করে বানানো: বাসার ফোনে টাইপ করতে হয় না, শুধু বড় বাটনে চাপ। আর যিনি সাহায্য/রিমোট জব করবেন, তাঁর জন্য সব প্রিমিয়াম ফিচার — **সম্পূর্ণ ফ্রি, কোনো paywall নেই।**
 
 Developer: **MEHEBUB HASAN SHIMUL**
 
 📥 APK ডাউনলোড: https://github.com/mehebubhasanshimul/cth-remote-support/releases/latest/download/app-debug.apk
+
+🎨 নতুন প্রফেশনাল লোগো (v3.0.0): গাঢ় নেভি ব্যাজে সবুজ ফোন, signal arcs, হলুদ bolt আর সাদা remote cursor — adaptive icon (circle/squircle সব mask-এ ঠিক থাকবে) এবং অ্যাপের header-এও একই লোগো।
 
 > Host চালু করতে Android-এর স্ক্রিন-শেয়ার অনুমতি দিতে হবে। চলার সময় notification ও Android-এর স্ক্রিন/ক্যামেরা ইন্ডিকেটর দেখা যাবে। Notification-এর Stop দিয়ে যেকোনো সময় বন্ধ করা যাবে। যার ফোন, তার জানা ও সম্মতিতেই চালু করুন।
 
@@ -18,7 +20,7 @@ Developer: **MEHEBUB HASAN SHIMUL**
 
 কোড আর PIN একবার তৈরি হলে সেভ থাকে, পরের বার একই নম্বর দেখাবে। টাইপ করার দরকার নেই।
 
-একবারের সেটআপ (সাহায্যকারী করে দেবেন): Accessibility-তে **CTH Remote Support Control** ON, Battery Unrestricted, MIUI Autostart ON। ক্যামেরা চাইলে Camera permission, নোটিফিকেশন চাইলে Notification access + সেটিংসে ফরওয়ার্ড ON।
+একবারের সেটআপ (সাহায্যকারী করে দেবেন): হোম স্ক্রিনের **🩺 Host প্রস্তুতি চেকলিস্ট** দেখে Accessibility-তে **CTH Remote Support Control** ON, Battery Unrestricted, MIUI Autostart ON করুন। ক্যামেরা চাইলে Camera permission, নোটিফিকেশন চাইলে Notification access + সেটিংসে ফরওয়ার্ড ON।
 
 ## অন্য ফোনে (যিনি সাহায্য করবেন)
 
@@ -28,6 +30,41 @@ Developer: **MEHEBUB HASAN SHIMUL**
 4. QR না হলে বাসার ফোনে দেখানো **কোড** আর **PIN** হাতে বসিয়ে বড় **▶ Connect — কানেক্ট করুন** বাটনে চাপ দিন।
 5. বাসার ফোনের স্ক্রিন দেখা যাবে। ট্যাপ/সোয়াইপ করে কন্ট্রোল করুন, ⛶ Full দিয়ে ফুলস্ক্রিন করুন।
 
+## 🔄 Update Center — অ্যাপের ভেতর থেকেই আপডেট
+
+- অ্যাপ খুললেই নিজে আপডেট চেক করে (৬ ঘণ্টায় একবার, ইন্টারনেট না থাকলে চুপ থাকে)।
+- হোমের Pro Dashboard বা সেটিংসে **🔄 আপডেট চেক করুন** চেপে যেকোনো সময় হাতে চেক করা যায়। বর্তমান ভার্সন সেটিংসে দেখা যায়।
+- নতুন ভার্সন থাকলে বাংলায় নোটসহ ডায়ালগ আসবে। **এখনই আপডেট** চাপলে APK ডাউনলোড হবে (notification-এ progress দেখাবে), শেষ হলে ইনস্টল স্ক্রিন নিজে আসবে।
+- প্রথমবার Android ‘এই অ্যাপ থেকে ইনস্টল’ অনুমতি চাইতে পারে — অনুমতি দিয়ে আবার আপডেট চেক করুন।
+
+## ⭐ Pro ফিচার (সব ফ্রি)
+
+**📊 Pro Dashboard (হোম):** মোট সেশন সংখ্যা, মোট সেশন সময়, আনুমানিক ডাটা ব্যবহার, শেষ সেশন, কানেকশনের স্বাস্থ্য (latency অনুযায়ী), latency bar graph (সর্বশেষ ৩০ সেকেন্ড), 🏓 Ping টেস্ট (গড়/সর্বনিম্ন/সর্বোচ্চ)।
+
+**📖 Device Book:** সেভ করা ডিভাইসে নাম, ⭐ প্রিয়, 📝 নোট, শেষ কানেক্টের সময়; নাম দিয়ে 🔍 খোঁজা; এক ট্যাপে কানেক্ট। পুরোনো সেভ করা ডিভাইস নিজে থেকেই Device Book-এ চলে আসবে।
+
+**💼 Remote Job Tools (হিস্টরি ট্যাব):** ঘণ্টার রেট (৳) বসিয়ে কাজের টাইমার শুরু/থামানো, চলমান বিল দেখা, 🧾 বিল সারাংশ কপি/Share, সেশন নোট, ✅ Checklist (সাধারণ সাপোর্ট / সফটওয়্যার ইনস্টল / নেটওয়ার্ক সমস্যা template সহ), audit/session log Share বা Downloads-এ সেভ।
+
+**✏️ Session Pro Tools (Controller):** স্ক্রিনের উপর আঁকা (Annotation — আঁকা শুধু নিজের ফোনে থাকে, Host-এ যায় না), আঁকাসহ Screenshot সেভ/Share, 🎚 adaptive auto-quality (latency বেশি হলে নিজে quality কমিয়ে স্ক্রিন সচল রাখে), 💾 bandwidth saver (কম ডাটা), reconnect countdown বাংলায়, ⚡ quick macro (Host ফোনে Wi-Fi/Bluetooth/Display/Sound সেটিংস এক ট্যাপে খোলা)।
+
+**🛡 Security Pro:** 🔐 নতুন কোড/PIN বানানো (পুরোনো QR বাতিল হয়ে যায়), Host approval সেটিং (ডিফল্ট OFF — বয়স্কদের ফ্লো বদলায় না; ON করলে প্রতিটি Controller-কে Host ফোনে Approve করতে হবে, notification থেকেও করা যায়), ⏳ idle auto-disconnect (৫/১০/১৫/৩০ মিনিট), নিজের নাম সেট করলে Host ফোনে Controller-এর নাম দেখায়।
+
+**🩺 Host প্রস্তুতি চেকলিস্ট (হোম):** Accessibility, Battery Unrestricted, MIUI Autostart নির্দেশনা, Camera, Notification access — কোনটা ঠিক আছে এক নজরে, এক ট্যাপে সংশ্লিষ্ট সেটিংস।
+
+**Controller (আগের সব):** ফুলস্ক্রিন লাইভ স্ক্রিন, ট্যাপ/লং-প্রেস/সোয়াইপ, Back/Home/Recents/Notifications/Quick Settings/Lock/Power, Volume +/-, Wake, Torch, Front/Back ক্যামেরা, Host নোটিফিকেশন প্যানেল, Screenshot, quality presets, latency/FPS/session timer, Host ডিভাইস তথ্য, Host-এর অ্যাপ খোলা, clipboard/chat, ছোট ফাইল পাঠানো (সর্বোচ্চ ১ MB, পাওয়ার দিকে Accept লাগবে)।
+
+**Host (আগের সব):** এক-চাপে কোড+PIN+QR, foreground service + notification (Stop বাটনসহ), auto-reconnect, রিবুটের পর auto-connect, Start-এর পর auto-minimize, keep-awake, ফাইল এলে Accept/Reject।
+
+**সাধারণ:** সহজ হোম স্ক্রিন (দুটি বড় বাটন), QR স্ক্যান করে অটো-কানেক্ট, হোম/Controller/সেটিংস/হিস্টরি ট্যাব, বাংলা/English, FPS/quality/resolution সেটিংস। Server link অ্যাপের ভেতরে built-in, UI-তে দেখা যায় না।
+
+## 💼 রিমোট জবের কাজের ধারা
+
+1. ক্লায়েন্টের ফোনে Host চালু করিয়ে QR স্ক্যান করে কানেক্ট করুন (বা Device Book থেকে এক ট্যাপে)।
+2. হিস্টরি ট্যাবে রেট বসিয়ে **▶ কাজ শুরু** চাপুন, দরকারে Checklist template যোগ করুন।
+3. কাজের সময় Annotation দিয়ে স্ক্রিনে দাগ দিয়ে বোঝান, দরকারে আঁকাসহ Screenshot Share করুন।
+4. কাজ শেষে **⏸ থামান**, নোট লিখুন, **🧾 বিল সারাংশ** কপি/Share করে ক্লায়েন্টকে পাঠান।
+5. প্রমাণ হিসেবে audit log সেভ/Share করে রাখুন।
+
 ## সমস্যা হলে
 
 - **QR স্ক্যান হচ্ছে না** — QR পুরোটা ক্যামেরার ভেতরে রাখুন, ফোন একটু দূরে/কাছে করুন, আলো বাড়ান বা টর্চ জ্বালান। ক্যামেরার অনুমতি না দিলে স্ক্যান হবে না; তখন কোড/PIN হাতে বসান।
@@ -36,20 +73,22 @@ Developer: **MEHEBUB HASAN SHIMUL**
 - **“অনেকবার ভুল PIN দেওয়া হয়েছে”** — একটু অপেক্ষা করে সঠিক PIN দিন। সঠিক PIN দিলে কানেক্ট হবেই, lock হয়ে থাকবে না।
 - **“অন্য ফোন ইতিমধ্যে কানেক্ট আছে”** — আগের ফোনে Disconnect/Stop করে আবার চেষ্টা করুন।
 - **“বাসার ফোন এখনো চালু হয়নি”** — বাসার ফোনে **শুরু করুন** চাপা হয়নি, বা ইন্টারনেট নেই। ওই ফোনে শুরু চাপতে বলুন।
+- **“Host ফোনে অনুমতির অপেক্ষা”** — Host approval ON আছে; বাসার ফোনে notification বা অ্যাপে **Approve** চাপতে হবে।
 - **প্রথম কানেকশনে দেরি** — সার্ভার ঘুম থেকে উঠতে ৩০–৬০ সেকেন্ড লাগতে পারে। অ্যাপ নিজে আবার কানেক্ট করবে, বার বার বাটন চাপবেন না।
+- **আপডেট ডাউনলোডের পর ইনস্টল আসছে না** — Downloads ফোল্ডার থেকে `cth-remote-support-update.apk` ইনস্টল করুন; Android-এ ‘এই অ্যাপ থেকে ইনস্টল’ অনুমতি দেওয়া আছে কিনা দেখুন।
 - **রিবুটের পর** — Host চালু থাকলে ফোন ওপেন হওয়ার সাথে সাথে নিজে কানেক্ট হবে। স্ক্রিন দেখতে notification-এ ট্যাপ করে একবার অনুমতি দিতে হবে (Android-এর নিয়ম)। MIUI-তে Autostart ON না থাকলে আটকে যেতে পারে।
 - **লক স্ক্রিন** — ছবি কালো/লক দেখা যাবে; PIN দিয়ে আনলক করা যাবে না।
 
-## ফিচার
+## সীমাবদ্ধতা (সৎভাবে)
 
-**Controller:** ফুলস্ক্রিন লাইভ স্ক্রিন, ট্যাপ/লং-প্রেস/সোয়াইপ, Back/Home/Recents/Notifications/Quick Settings/Lock/Power, Volume +/-, Wake, Torch, Front/Back ক্যামেরা, Host নোটিফিকেশন প্যানেল, Screenshot সেভ, quality presets, latency/FPS/session timer, Host ডিভাইস তথ্য, Host-এর অ্যাপ খোলা, clipboard/chat, ছোট ফাইল পাঠানো (সর্বোচ্চ ১ MB, পাওয়ার দিকে Accept লাগবে)।
-
-**Host:** এক-চাপে কোড+PIN, foreground service + notification (Stop বাটনসহ), auto-reconnect, রিবুটের পর auto-connect, Start-এর পর auto-minimize, keep-awake, ফাইল এলে Accept/Reject।
-
-**সাধারণ:** সহজ হোম স্ক্রিন (দুটি বড় বাটন), QR স্ক্যান করে অটো-কানেক্ট, হোম/Controller/সেটিংস/হিস্টরি ট্যাব, সেভ করা ডিভাইস, বাংলা/English, FPS/quality/resolution সেটিংস। Server link অ্যাপের ভেতরে built-in, UI-তে দেখা যায় না।
+- Android-এর নিয়মে স্ক্রিন শেয়ারের consent, notification ও স্ক্রিন/ক্যামেরা ইন্ডিকেটর লুকানো যায় না — কোনো অ্যাপই পারে না।
+- ফাইল সর্বোচ্চ ১ MB; বড় ফাইলের জন্য অন্য মাধ্যম ব্যবহার করুন।
+- ডাটা ব্যবহারের হিসাব আনুমানিক (শুধু আসা স্ক্রিন/ক্যামেরা ফ্রেম গোনা হয়)।
+- এই ভার্সনটি build মেশিনে Android compile/device test করা হয়নি — GitHub Actions-এর প্রথম রান ও ফোনে টেস্টেই চূড়ান্ত যাচাই হবে।
 
 ## নিরাপত্তা
 
-- কোড + PIN শুধু যাকে সাহায্য করতে দেবেন তাকেই বলুন, অন্য কাউকে নয়।
+- কোড + PIN শুধু যাকে সাহায্য করতে দেবেন তাকেই বলুন, অন্য কাউকে নয়। সন্দেহ হলে **🔐 নতুন কোড/PIN** বানিয়ে নিন।
 - Relay শুধু জোড়া লাগানো Host/Controller-এর মধ্যে মেসেজ পাঠায়, কিছু সংরক্ষণ করে না।
 - ক্যামেরা ও নোটিফিকেশন ফরওয়ার্ড শুধু ফোনের মালিকের সম্মতিতে চালু করুন।
+- আইকন/notification কখনো লুকানো হয় না; keylogging বা গোপন নজরদারির কোনো ফিচার নেই।

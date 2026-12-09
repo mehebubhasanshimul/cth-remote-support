@@ -3,10 +3,15 @@ package com.mehebub.remotesupport
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.DownloadManager
+import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -58,7 +63,7 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.min
 
 /**
- * CTH Remote Support v2.3 — one APK, two modes, elderly-simple easy mode.
+ * CTH Remote Support v3.0.0 Pro (all features free) — one APK, two modes, elderly-simple easy mode.
  * Host (home phone): explicit MediaProjection consent, visible foreground
  * service notification, optional auto-minimize to Home after Start.
  * Controller (Mehebub's phone): fullscreen live screen, camera view,
@@ -108,6 +113,33 @@ class MainActivity : Activity() {
     private val tabSections = mutableMapOf<Int, MutableList<View>>()
     private val tabButtons = mutableListOf<Button>()
     private var statusPill: TextView? = null
+    // v3.0.0 pro state
+    private var dashboardView: TextView? = null
+    private var healthView: TextView? = null
+    private var jobView: TextView? = null
+    private var latencyGraph: BarGraphView? = null
+    private var annotationView: AnnotationView? = null
+    private var annotateButton: Button? = null
+    private var rateField: EditText? = null
+    private var jobNotesField: EditText? = null
+    private var controllerNameField: EditText? = null
+    private var sessionBytesTotal = 0L
+    private var sessionStatsCounted = false
+    private var lastActivityMs = System.currentTimeMillis()
+    private val latencyHistory = mutableListOf<Float>()
+    private var reconnectDeadlineMs = 0L
+    private var qualityStep = 1 // 0 low, 1 balanced, 2 high, 3 ultra
+    private var lastAutoQualityMs = 0L
+    private var pingTestRemaining = 0
+    private val pingTestResults = mutableListOf<Long>()
+    private var pendingUpdateDownloadId = -1L
+    private var idleButton: Button? = null
+    private val downloadReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            val id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L)
+            if (id == pendingUpdateDownloadId && id != -1L) installDownloadedApk(id)
+        }
+    }
 
     // Controller state
     @Volatile private var controllerWanted = false
@@ -159,7 +191,21 @@ class MainActivity : Activity() {
             runOnUiThread { showHostFileOfferDialog(name, size) }
         }
         mainHandler.post(statsTicker)
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(downloadReceiver,
+                    IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE),
+                    Context.RECEIVER_EXPORTED)
+            } else {
+                registerReceiver(downloadReceiver,
+                    IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE))
+            }
+        } catch (e: Exception) { /* ignore */ }
+        HostService.approvalListener = { name ->
+            runOnUiThread { showApprovalDialog(name) }
+        }
         maybeGrantConsent(intent)
+        checkForUpdate(manual = false)
     }
 
     override fun onNewIntent(intent: Intent?) {
@@ -182,6 +228,8 @@ class MainActivity : Activity() {
         HostService.chatListener = null
         HostService.fileOfferListener = null
         mainHandler.removeCallbacks(statsTicker)
+        HostService.approvalListener = null
+        try { unregisterReceiver(downloadReceiver) } catch (e: Exception) { /* ignore */ }
         super.onDestroy()
     }
 
@@ -308,20 +356,14 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        titleRow.addView(TextView(this).apply {
-            text = "CTH"
-            textSize = 17f
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(Color.parseColor("#06130D"))
-            gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                setColor(accentColor()); cornerRadius = dp(14).toFloat()
-            }
+        titleRow.addView(ImageView(this).apply {
+            setImageResource(R.drawable.logo_badge)
+            contentDescription = "CTH Remote Support logo"
             layoutParams = LinearLayout.LayoutParams(dp(58), dp(58)).apply { setMargins(0, 0, dp(12), 0) }
         })
         val titleBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         titleBox.addView(label("CTH Remote Support", 24f, true).apply { setPadding(0, 0, 0, 0) })
-        titleBox.addView(smallLabel("v2.3.0 • Developer: MEHEBUB HASAN SHIMUL").apply { setPadding(0, dp(2), 0, 0) })
+        titleBox.addView(smallLabel("v3.0.0 Pro • সব ফিচার ফ্রি • Developer: MEHEBUB HASAN SHIMUL").apply { setPadding(0, dp(2), 0, 0) })
         titleRow.addView(titleBox)
         header.addView(titleRow)
         header.addView(
@@ -372,6 +414,9 @@ class MainActivity : Activity() {
             "শুরু চাপলে অনুমতি চাইবে — ‘Start now / এখনই শুরু’ চাপুন। তারপর অ্যাপ নিজে পেছনে চলে যাবে।",
             "Tap Start, then allow screen sharing. The app then moves to the background by itself."
         )))
+        easyHostPanel!!.addView(button(t("🔐 নতুন কোড/PIN বানান (পুরোনো QR বাতিল হবে)", "🔐 New code/PIN (old QR stops working)")) {
+            rotatePin()
+        })
         easyCard.addView(easyHostPanel)
         section(easyCard)
 
@@ -395,6 +440,41 @@ class MainActivity : Activity() {
         statusCard.addView(statsView)
         section(statusCard)
 
+        // PRO DASHBOARD (v3.0.0, free)
+        val proCard = card()
+        proCard.addView(label(t("📊 Pro Dashboard", "📊 Pro Dashboard"), 17f, true))
+        dashboardView = smallLabel("")
+        proCard.addView(dashboardView)
+        proCard.addView(smallLabel(t("Latency graph (সর্বশেষ ৩০ সেকেন্ড)", "Latency graph (last 30s)")))
+        latencyGraph = BarGraphView(this).apply {
+            barColor = accentColor()
+            layoutParams = LinearLayout.LayoutParams(-1, dp(56)).apply { setMargins(0, dp(4), 0, dp(4)) }
+            setBackgroundColor(Color.parseColor("#1F2148"))
+        }
+        proCard.addView(latencyGraph)
+        proCard.addView(buttonRow(
+            rowButton(t("🏓 Ping টেস্ট", "🏓 Ping test")) { startPingTest() },
+            rowButton(t("🔄 আপডেট চেক করুন", "🔄 Check update")) { checkForUpdate(manual = true) }
+        ))
+        section(proCard)
+
+        // HOST HEALTH CHECKLIST (v3.0.0)
+        val healthCard = card()
+        healthCard.addView(label(t("🩺 Host প্রস্তুতি চেকলিস্ট", "🩺 Host readiness checklist"), 17f, true))
+        healthView = smallLabel("")
+        healthCard.addView(healthView)
+        healthCard.addView(buttonRow(
+            rowButton("Accessibility") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
+            rowButton(t("Battery", "Battery")) { requestBatteryUnrestricted() },
+            rowButton(t("Autostart", "Autostart")) { openAutostartSettings() }
+        ))
+        healthCard.addView(buttonRow(
+            rowButton(t("📷 Camera", "📷 Camera")) { requestCameraPermission() },
+            rowButton(t("🔔 Notification", "🔔 Notification")) { openNotificationAccess() },
+            rowButton(t("↻ আবার চেক", "↻ Recheck")) { refreshHealthChecklist() }
+        ))
+        section(healthCard)
+
         // Connection / saved devices card
         val connCard = card()
         connCard.addView(label(t("🔗 কানেকশন ও সেভ করা ডিভাইস", "🔗 Connection & Saved Devices"), 17f, true))
@@ -415,6 +495,9 @@ class MainActivity : Activity() {
                 rowButton(t("📂 সেভ করা ডিভাইস", "📂 Saved devices")) { showProfiles() }
             )
         )
+        connCard.addView(button(t("📖 Device Book — খুঁজুন / প্রিয় / এক-ট্যাপে কানেক্ট", "📖 Device Book — search / favorite / one-tap connect")) {
+            showDeviceBook()
+        })
         section(connCard)
 
         // Host card
@@ -499,6 +582,10 @@ class MainActivity : Activity() {
         }
         screenFrame.addView(screenView)
         screenFrame.addView(cameraView)
+        annotationView = AnnotationView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(-1, -1)
+        }
+        screenFrame.addView(annotationView)
         screenFrame.addView(exitFsButton)
         screenFrameIndex = ctrlCard.childCount
         ctrlCard.addView(screenFrame)
@@ -550,6 +637,19 @@ class MainActivity : Activity() {
             rowButton(t("⚖ Balanced", "⚖ Balanced")) { sendQualityPreset(8, 55, 720) },
             rowButton(t("🚀 High", "🚀 High")) { sendQualityPreset(12, 70, 960) },
             rowButton(t("🔥 Ultra", "🔥 Ultra")) { sendQualityPreset(16, 85, 1080) }
+        ))
+        ctrlCard.addView(buttonRow(
+            rowButton(t("✏️ আঁকুন (Annotation)", "✏️ Annotate")) { toggleAnnotate() }.also { annotateButton = it },
+            rowButton(t("🧹 আঁকা মুছুন", "🧹 Clear drawing")) { annotationView?.clearStrokes() },
+            rowButton(t("🖼 আঁকাসহ Screenshot", "🖼 Annotated shot")) { saveAnnotatedScreenshot(share = false) },
+            rowButton(t("↗ Share", "↗ Share")) { saveAnnotatedScreenshot(share = true) }
+        ))
+        ctrlCard.addView(smallLabel(t("⚡ Quick macro (Host ফোনে খুলবে)", "⚡ Quick macros (open on host)")))
+        ctrlCard.addView(buttonRow(
+            rowButton("Wi-Fi") { sendMacro("wifi") },
+            rowButton("Bluetooth") { sendMacro("bluetooth") },
+            rowButton(t("Display", "Display")) { sendMacro("display") },
+            rowButton(t("Sound", "Sound")) { sendMacro("sound") }
         ))
         ctrlCard.addView(buttonRow(
             rowButton(t("📋 Clipboard পাঠাও", "📋 Send clipboard")) { showClipboardDialog() },
@@ -638,6 +738,36 @@ class MainActivity : Activity() {
             "রিবুটের পর Host নিজে relay-তে কানেক্ট হবে (কন্ট্রোল/ক্যামেরা/নোটিফিকেশন চলবে)। স্ক্রিন দেখতে Android-এর consent একবার দিতে হবে — notification-এ ট্যাপ করলেই consent স্ক্রিন আসবে।",
             "After reboot the host auto-connects to the relay (control/camera/notifications work). Screen view still needs one Android consent tap — tap the notification to grant it."
         )))
+        settingsCard.addView(label(t("⭐ Pro সেটিংস (সব ফ্রি)", "⭐ Pro settings (all free)"), 16f, true))
+        settingsCard.addView(smallLabel(t("বর্তমান ভার্সন: v3.0.0 (6)", "Current version: v3.0.0 (6)")))
+        settingsCard.addView(button(t("🔄 আপডেট চেক করুন (Update Center)", "🔄 Check for update (Update Center)"), true) {
+            checkForUpdate(manual = true)
+        })
+        settingsCard.addView(smallLabel(t("আপনার নাম (Host ফোনে দেখাবে)", "Your name (shown on host phone)")))
+        controllerNameField = field(t("যেমন: মেহবুব", "e.g. Mehebub"))
+        controllerNameField!!.setText(p.getString("controller_name", "") ?: "")
+        settingsCard.addView(controllerNameField)
+        settingsCard.addView(switchRow(
+            t("🎚 Auto quality (latency দেখে নিজে ঠিক হবে)", "🎚 Adaptive auto-quality"),
+            p.getBoolean("auto_quality", true)
+        ) { prefs().edit().putBoolean("auto_quality", it).apply() })
+        settingsCard.addView(switchRow(
+            t("💾 Bandwidth saver (কম ডাটা খরচ)", "💾 Bandwidth saver"),
+            p.getBoolean("bandwidth_saver", false)
+        ) { checked ->
+            prefs().edit().putBoolean("bandwidth_saver", checked).apply()
+            if (checked) applyQualityStep(0)
+        })
+        settingsCard.addView(switchRow(
+            t("🛡 Host approval (Controller এলে অনুমতি চাইবে)", "🛡 Host session approval"),
+            p.getBoolean("host_approval", false)
+        ) { prefs().edit().putBoolean("host_approval", it).apply() })
+        settingsCard.addView(smallLabel(t(
+            "Host approval ডিফল্ট OFF, তাই বয়স্কদের সহজ ফ্লো বদলাবে না। ON করলে প্রতিটি নতুন Controller-কে Host ফোনে Approve করতে হবে।",
+            "Host approval is OFF by default so the elderly flow is unchanged. When ON, each new controller must be approved on the host phone."
+        )))
+        settingsCard.addView(button("") { cycleIdleDisconnect() }.also { idleButton = it })
+        updateIdleButton()
         settingsCard.addView(button(t("💾 সেটিংস সেভ করো", "💾 Save settings"), true) {
             saveSettings()
             setStatus(t("সেটিংস সেভ হয়েছে।", "Settings saved."))
@@ -663,6 +793,39 @@ class MainActivity : Activity() {
             )
         )
         section(logCard, 3)
+
+        // REMOTE JOB TOOLS (v3.0.0, free)
+        val jobCard = card()
+        jobCard.addView(label(t("💼 Remote Job Tools", "💼 Remote Job Tools"), 17f, true))
+        jobView = smallLabel("")
+        jobCard.addView(jobView)
+        jobCard.addView(smallLabel(t("ঘণ্টার রেট (৳)", "Hourly rate (BDT)")))
+        rateField = field("300", InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL)
+        rateField!!.setText(prefs().getString("job_rate", "300") ?: "300")
+        jobCard.addView(rateField)
+        jobCard.addView(buttonRow(
+            rowButton(t("▶ কাজ শুরু", "▶ Start job")) { startJobTimer() },
+            rowButton(t("⏸ থামান", "⏸ Pause")) { pauseJobTimer() },
+            rowButton(t("🧾 বিল সারাংশ", "🧾 Bill summary")) { showBillSummary() }
+        ))
+        jobCard.addView(smallLabel(t("কাজের নোট", "Session notes")))
+        jobNotesField = field(t("কী কাজ হলো লিখুন…", "What was done…"))
+        jobNotesField!!.setText(prefs().getString("job_notes", "") ?: "")
+        jobCard.addView(jobNotesField)
+        jobCard.addView(buttonRow(
+            rowButton(t("💾 নোট সেভ", "💾 Save notes")) {
+                prefs().edit().putString("job_notes", jobNotesField?.text.toString())
+                    .putString("job_rate", rateField?.text.toString()).apply()
+                setStatus(t("নোট সেভ হয়েছে।", "Notes saved."))
+            },
+            rowButton(t("✅ Checklist", "✅ Checklist")) { showChecklist() },
+            rowButton(t("📋 Template", "📋 Templates")) { showChecklistTemplates() }
+        ))
+        jobCard.addView(buttonRow(
+            rowButton(t("↗ Audit log share", "↗ Share audit log")) { shareAuditLog() },
+            rowButton(t("💾 Audit log সেভ", "💾 Save audit log")) { saveAuditLog() }
+        ))
+        section(jobCard, 3)
 
         val scroll = ScrollView(this).apply {
             setBackgroundColor(Color.parseColor("#0D0E26"))
@@ -701,6 +864,9 @@ class MainActivity : Activity() {
         selectTab(currentTab)
         updateResolutionButton()
         updateAccentButton()
+        refreshHealthChecklist()
+        refreshDashboard()
+        refreshJobView()
     }
 
     private fun recreateUi() {
@@ -743,6 +909,20 @@ class MainActivity : Activity() {
         statsView.text =
             "Host: ${if (hostPresent) "online" else "offline"} • FPS: $fpsNow • ${kbNow} KB/s • " +
                 "Latency: ${if (latencyMs >= 0) "$latencyMs ms" else "—"} • Session: $timer • Camera: $cameraMode"
+        if (controllerWanted && latencyMs >= 0) {
+            latencyHistory.add(latencyMs.toFloat())
+            while (latencyHistory.size > 30) latencyHistory.removeAt(0)
+            latencyGraph?.values = latencyHistory.toList()
+        }
+        refreshDashboard()
+        refreshJobView()
+        maybeAutoQuality(fpsNow, kbNow)
+        maybeIdleDisconnect()
+        if (controllerReconnectScheduled && reconnectDeadlineMs > 0) {
+            val remain = ((reconnectDeadlineMs - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L)
+            setStatus(t("ইন্টারনেট কেটে গেছে। ${remain} সেকেন্ড পরে নিজে আবার কানেক্ট হবে…",
+                "Connection lost. Reconnecting in ${remain}s…"))
+        }
     }
 
     // ------------------------------------------------------------------
@@ -782,6 +962,7 @@ class MainActivity : Activity() {
             .putInt("fps", (fpsField.text.toString().toIntOrNull() ?: 8).coerceIn(1, 20))
             .putInt("quality", (qualityField.text.toString().toIntOrNull() ?: 55).coerceIn(20, 90))
             .putInt("reconnect_sec", (reconnectField.text.toString().toIntOrNull() ?: 4).coerceIn(2, 30))
+            .putString("controller_name", controllerNameField?.text?.toString()?.trim() ?: prefs().getString("controller_name", ""))
             .apply()
     }
 
@@ -845,9 +1026,10 @@ class MainActivity : Activity() {
         }
         if (!validateInputs()) return
         val profiles = profilesJson()
-        profiles.put(name, JSONObject()
-            .put("code", codeField.text.toString().trim())
-            .put("password", passwordField.text.toString()))
+        val existing = profiles.optJSONObject(name) ?: JSONObject()
+        existing.put("code", codeField.text.toString().trim())
+            .put("password", passwordField.text.toString())
+        profiles.put(name, existing)
         prefs().edit().putString("profiles", profiles.toString()).apply()
         addLog("Saved device profile: $name")
         setStatus(t("ডিভাইস সেভ হয়েছে: $name", "Device saved: $name"))
@@ -1165,11 +1347,15 @@ class MainActivity : Activity() {
         controllerAttempt = 0
         controlConfirmed = false
         sessionStartMs = 0L
+        sessionBytesTotal = 0L
+        sessionStatsCounted = false
+        lastActivityMs = System.currentTimeMillis()
         addLog("Controller connecting")
         openControllerSocket()
     }
 
     private fun disconnectController() {
+        finalizeSessionStats()
         controllerWanted = false
         controllerAuthFailed = false
         controllerConnecting = false
@@ -1213,6 +1399,8 @@ class MainActivity : Activity() {
                 val bitmap = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) ?: return
                 framesThisSecond++
                 bytesThisSecond += data.size
+                sessionBytesTotal += data.size
+                lastActivityMs = System.currentTimeMillis()
                 runOnUiThread {
                     if (kind == HostService.FRAME_CAMERA) {
                         cameraView.setImageBitmap(bitmap)
@@ -1255,6 +1443,7 @@ class MainActivity : Activity() {
         val base = (reconnectField.text.toString().toIntOrNull() ?: 4).coerceIn(2, 30)
         val delaySec = min(60L, base.toLong() shl min(controllerAttempt - 1, 4))
         val scheduledGeneration = controllerGeneration
+        reconnectDeadlineMs = System.currentTimeMillis() + delaySec * 1000L
         runOnUiThread {
             setStatus(t(
                 "ইন্টারনেট কেটে গেছে। ${delaySec} সেকেন্ড পরে নিজে আবার কানেক্ট হবে…",
@@ -1274,7 +1463,18 @@ class MainActivity : Activity() {
             "auth_ok" -> {
                 controllerConnecting = false
                 controllerAttempt = 0
-                if (sessionStartMs == 0L) sessionStartMs = System.currentTimeMillis()
+                reconnectDeadlineMs = 0L
+                if (sessionStartMs == 0L) {
+                    sessionStartMs = System.currentTimeMillis()
+                    val p = prefs()
+                    p.edit()
+                        .putInt("stat_sessions", p.getInt("stat_sessions", 0) + 1)
+                        .putLong("stat_last_session", sessionStartMs)
+                        .apply()
+                    markDeviceConnected(codeField.text.toString().trim())
+                }
+                sendRaw(JSONObject().put("type", "control").put("action", "hello")
+                    .put("name", controllerDisplayName()))
                 setStatus(t("কানেক্ট হয়েছে ✅ বাসার ফোনের স্ক্রিন আসছে…",
                     "Connected ✅ Waiting for the home phone screen…"))
             }
@@ -1291,6 +1491,7 @@ class MainActivity : Activity() {
                 // Auth/role errors: STOP the reconnect loop and wait for the
                 // user. Retrying wrong credentials is what caused the
                 // 'Too many failed attempts' lockout.
+                finalizeSessionStats()
                 controllerAuthFailed = true
                 controllerWanted = false
                 controllerConnecting = false
@@ -1312,7 +1513,19 @@ class MainActivity : Activity() {
                 try { controllerSocket?.close(1000, "auth error") } catch (e: Exception) { /* ignore */ }
                 controllerSocket = null
             }
-            "pong" -> latencyMs = System.currentTimeMillis() - json.optLong("t")
+            "pong" -> {
+                latencyMs = System.currentTimeMillis() - json.optLong("t")
+                if (pingTestRemaining > 0) {
+                    pingTestResults.add(latencyMs)
+                    pingTestRemaining--
+                    if (pingTestRemaining == 0 && pingTestResults.isNotEmpty()) {
+                        val avg = pingTestResults.average().toLong()
+                        setStatus(t("🏓 Ping টেস্ট: গড় ${avg} ms (সর্বনিম্ন ${pingTestResults.minOrNull()} ms, সর্বোচ্চ ${pingTestResults.maxOrNull()} ms)",
+                            "🏓 Ping test: avg ${avg} ms"))
+                        addLog("Ping test avg ${avg}ms")
+                    }
+                }
+            }
             "info" -> showDeviceInfo(json)
             "app_list" -> showAppList(json.optJSONArray("apps"))
             "chat" -> {
@@ -1343,6 +1556,21 @@ class MainActivity : Activity() {
                     "settings" -> setStatus(
                         "Quality: FPS ${json.optInt("fps")}, Q ${json.optInt("quality")}, ${json.optInt("maxWidth")}px"
                     )
+                    "approval" -> setStatus(
+                        if (json.optBoolean("approved", false))
+                            t("Host অনুমতি দিয়েছে ✅ কন্ট্রোল করা যাবে।", "Host approved ✅ You can control now.")
+                        else t("Host ফোনে অনুমতির অপেক্ষা… ওই ফোনে Approve চাপতে হবে।",
+                            "Waiting for host approval… Approve must be tapped on the host phone.")
+                    )
+                    "hello" -> {
+                        val hostName = json.optString("name")
+                        if (hostName.isNotEmpty()) {
+                            prefs().edit().putString("trusted_host_name", hostName).apply()
+                            setStatus(t("কানেক্ট হয়েছে ✅ Host: $hostName", "Connected ✅ Host: $hostName"))
+                        }
+                    }
+                    "macro" -> setStatus(t("Host ফোনে খোলা হয়েছে: ${json.optString("name")}",
+                        "Opened on host: ${json.optString("name")}"))
                 }
             }
             "file_offer" -> showControllerFileOffer(json)
@@ -1524,6 +1752,7 @@ class MainActivity : Activity() {
     }
 
     private fun sendQualityPreset(fps: Int, quality: Int, maxWidth: Int) {
+        qualityStep = when (maxWidth) { 480 -> 0; 720 -> 1; 960 -> 2; else -> 3 }
         fpsField.setText(fps.toString())
         qualityField.setText(quality.toString())
         prefs().edit().putInt("max_width", maxWidth).apply()
@@ -1767,6 +1996,9 @@ class MainActivity : Activity() {
     }
 
     private fun sendRaw(json: JSONObject) {
+        if (json.optString("type") == "control" || json.optString("type") == "chat") {
+            lastActivityMs = System.currentTimeMillis()
+        }
         val socket = controllerSocket
         if (socket == null) {
             if (json.optString("type") != "ping") {
@@ -1777,10 +2009,706 @@ class MainActivity : Activity() {
         socket.send(json.toString())
     }
 
+
+    // ------------------------------------------------------------------
+    // v3.0.0 PRO — all features free, no paywall
+    // ------------------------------------------------------------------
+
+    private fun controllerDisplayName(): String {
+        val saved = prefs().getString("controller_name", "").orEmpty().trim()
+        return if (saved.isNotEmpty()) saved.take(40)
+        else (Build.MANUFACTURER + " " + Build.MODEL).trim().take(40)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun currentVersionCode(): Long = try {
+        val info = packageManager.getPackageInfo(packageName, 0)
+        if (Build.VERSION.SDK_INT >= 28) info.longVersionCode
+        else info.versionCode.toLong()
+    } catch (e: Exception) { 6L }
+
+    // ---- Update Center ----
+    private fun checkForUpdate(manual: Boolean) {
+        val p = prefs()
+        val now = System.currentTimeMillis()
+        if (!manual && now - p.getLong("last_update_check", 0L) < 6 * 60 * 60 * 1000L) return
+        p.edit().putLong("last_update_check", now).apply()
+        if (manual) setStatus(t("আপডেট চেক হচ্ছে…", "Checking for update…"))
+        Thread {
+            try {
+                val request = Request.Builder().url(UPDATE_VERSION_URL).build()
+                client.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) throw Exception("http " + response.code)
+                    val body = response.body?.string() ?: throw Exception("empty")
+                    val json = JSONObject(body)
+                    val remoteCode = json.optLong("versionCode", 0L)
+                    val remoteName = json.optString("versionName", "")
+                    val apkUrl = json.optString("apkUrl", "")
+                    val notes = json.optString("notes", "")
+                    runOnUiThread {
+                        if (remoteCode > currentVersionCode() && apkUrl.startsWith("https://")) {
+                            AlertDialog.Builder(this)
+                                .setTitle(t("🔄 নতুন আপডেট: v$remoteName", "🔄 Update available: v$remoteName"))
+                                .setMessage(
+                                    t("বর্তমান ভার্সন: v3.0.0\n\n", "Current version: v3.0.0\n\n") + notes
+                                )
+                                .setPositiveButton(t("এখনই আপডেট", "Update now")) { _, _ ->
+                                    downloadUpdate(apkUrl, remoteName)
+                                }
+                                .setNegativeButton(t("পরে", "Later"), null)
+                                .show()
+                            addLog("Update available: v$remoteName")
+                        } else if (manual) {
+                            setStatus(t("✅ অ্যাপ আপ-টু-ডেট আছে (v3.0.0)।", "✅ App is up to date (v3.0.0)."))
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                if (manual) runOnUiThread {
+                    setStatus(t("আপডেট চেক হয়নি। ইন্টারনেট দেখে আবার চেষ্টা করুন।",
+                        "Update check failed. Check internet and try again."))
+                }
+            }
+        }.apply { isDaemon = true; start() }
+    }
+
+    private fun downloadUpdate(apkUrl: String, versionName: String) {
+        if (Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
+            AlertDialog.Builder(this)
+                .setTitle(t("ইনস্টলের অনুমতি লাগবে", "Install permission needed"))
+                .setMessage(t(
+                    "আপডেট ইনস্টল করতে Android-এ ‘এই অ্যাপ থেকে ইনস্টল’ অনুমতি দিন, তারপর আবার আপডেট চেক করুন।",
+                    "Allow installs from this app in Android settings, then check for update again."))
+                .setPositiveButton(t("সেটিংস খুলুন", "Open settings")) { _, _ ->
+                    try {
+                        startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            Uri.parse("package:$packageName")))
+                    } catch (e: Exception) { openAppSettings() }
+                }
+                .setNegativeButton(t("বন্ধ", "Close"), null)
+                .show()
+            return
+        }
+        try {
+            val manager = getSystemService(DownloadManager::class.java)
+            val request = DownloadManager.Request(Uri.parse(apkUrl))
+                .setTitle("CTH Remote Support v$versionName")
+                .setDescription(t("আপডেট ডাউনলোড হচ্ছে…", "Downloading update…"))
+                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                .setDestinationInExternalPublicDir(
+                    Environment.DIRECTORY_DOWNLOADS, "cth-remote-support-update.apk")
+                .setMimeType("application/vnd.android.package-archive")
+            pendingUpdateDownloadId = manager.enqueue(request)
+            setStatus(t("আপডেট ডাউনলোড হচ্ছে… শেষ হলে ইনস্টল স্ক্রিন আসবে।",
+                "Downloading update… installer will open when done."))
+            addLog("Update download started: v$versionName")
+        } catch (e: Exception) {
+            setStatus(t("ডাউনলোড শুরু হয়নি।", "Download could not start."))
+        }
+    }
+
+    private fun installDownloadedApk(downloadId: Long) {
+        try {
+            val manager = getSystemService(DownloadManager::class.java)
+            val uri = manager.getUriForDownloadedFile(downloadId) ?: return
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+            setStatus(t("ইনস্টল স্ক্রিন এসেছে — Install চাপুন।", "Installer opened — tap Install."))
+        } catch (e: Exception) {
+            setStatus(t("ইনস্টল স্ক্রিন খোলা যায়নি। Downloads থেকে APK ইনস্টল করুন।",
+                "Could not open installer. Install the APK from Downloads."))
+        }
+    }
+
+    // ---- Pro dashboard / stats ----
+    private fun finalizeSessionStats() {
+        if (sessionStartMs <= 0L || sessionStatsCounted) return
+        sessionStatsCounted = true
+        val durationSec = ((System.currentTimeMillis() - sessionStartMs) / 1000L).coerceAtLeast(0L)
+        val p = prefs()
+        p.edit()
+            .putLong("stat_total_sec", p.getLong("stat_total_sec", 0L) + durationSec)
+            .putLong("stat_total_bytes", p.getLong("stat_total_bytes", 0L) + sessionBytesTotal)
+            .apply()
+    }
+
+    private fun formatDuration(totalSec: Long): String =
+        String.format(Locale.US, "%d:%02d:%02d", totalSec / 3600, (totalSec % 3600) / 60, totalSec % 60)
+
+    private fun formatBytes(bytes: Long): String = when {
+        bytes >= 1024L * 1024 * 1024 -> String.format(Locale.US, "%.2f GB", bytes / 1073741824.0)
+        bytes >= 1024L * 1024 -> String.format(Locale.US, "%.1f MB", bytes / 1048576.0)
+        bytes >= 1024L -> String.format(Locale.US, "%.0f KB", bytes / 1024.0)
+        else -> "$bytes B"
+    }
+
+    private fun refreshDashboard() {
+        val view = dashboardView ?: return
+        val p = prefs()
+        val last = p.getLong("stat_last_session", 0L)
+        val lastText = if (last > 0L)
+            SimpleDateFormat("dd MMM, HH:mm", Locale.US).format(Date(last)) else "—"
+        val health = when {
+            !controllerWanted -> t("কানেক্ট নয়", "not connected")
+            latencyMs in 0..150 -> t("চমৎকার 🟢", "excellent 🟢")
+            latencyMs in 151..400 -> t("ভালো 🟡", "good 🟡")
+            latencyMs > 400 -> t("ধীর 🔴", "slow 🔴")
+            else -> t("মাপা হচ্ছে…", "measuring…")
+        }
+        view.text =
+            t("সেশন: ${p.getInt("stat_sessions", 0)}টি • মোট সময়: ${formatDuration(p.getLong("stat_total_sec", 0L))}\n",
+                "Sessions: ${p.getInt("stat_sessions", 0)} • Total time: ${formatDuration(p.getLong("stat_total_sec", 0L))}\n") +
+            t("ডাটা ব্যবহার (আনুমানিক): ${formatBytes(p.getLong("stat_total_bytes", 0L) + sessionBytesTotal)}\n",
+                "Data used (approx): ${formatBytes(p.getLong("stat_total_bytes", 0L) + sessionBytesTotal)}\n") +
+            t("শেষ সেশন: $lastText • কানেকশন: $health",
+                "Last session: $lastText • Health: $health")
+    }
+
+    private fun startPingTest() {
+        if (controllerSocket == null) {
+            setStatus(t("আগে Controller Connect করুন, তারপর Ping টেস্ট।",
+                "Connect the controller first, then run the ping test."))
+            return
+        }
+        pingTestResults.clear()
+        pingTestRemaining = 3
+        setStatus(t("🏓 Ping টেস্ট চলছে…", "🏓 Ping test running…"))
+        for (i in 0 until 3) {
+            mainHandler.postDelayed({
+                sendRaw(JSONObject().put("type", "ping").put("t", System.currentTimeMillis()))
+            }, i * 350L)
+        }
+    }
+
+    // ---- Host health checklist ----
+    private fun refreshHealthChecklist() {
+        val view = healthView ?: return
+        val power = getSystemService(PowerManager::class.java)
+        val batteryOk = power.isIgnoringBatteryOptimizations(packageName)
+        val cameraOk = checkSelfPermission(Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        val listeners = Settings.Secure.getString(contentResolver, "enabled_notification_listeners") ?: ""
+        val notifOk = listeners.contains(packageName)
+        fun mark(ok: Boolean) = if (ok) "✅" else "❌"
+        view.text =
+            "${mark(RemoteAccessibilityService.isEnabled())} Accessibility (কন্ট্রোলের জন্য)\n" +
+            "${mark(batteryOk)} Battery Unrestricted\n" +
+            "ℹ️ MIUI Autostart — Settings-এ গিয়ে ON করুন (অ্যাপ থেকে যাচাই হয় না)\n" +
+            "${mark(cameraOk)} Camera permission (ক্যামেরা দেখতে চাইলে)\n" +
+            "${mark(notifOk)} Notification access (নোটিফিকেশন পাঠাতে চাইলে)"
+    }
+
+    // ---- Device Book ----
+    private fun deviceNamesSorted(): List<String> {
+        val profiles = profilesJson()
+        val names = mutableListOf<String>()
+        val keys = profiles.keys()
+        while (keys.hasNext()) names.add(keys.next())
+        return names.sortedWith(compareByDescending<String> {
+            profiles.optJSONObject(it)?.optBoolean("fav", false) == true
+        }.thenByDescending {
+            profiles.optJSONObject(it)?.optLong("lastConnected", 0L) ?: 0L
+        })
+    }
+
+    private fun markDeviceConnected(code: String) {
+        try {
+            val profiles = profilesJson()
+            val keys = profiles.keys()
+            var changed = false
+            while (keys.hasNext()) {
+                val profile = profiles.optJSONObject(keys.next()) ?: continue
+                if (profile.optString("code") == code) {
+                    profile.put("lastConnected", System.currentTimeMillis())
+                    changed = true
+                }
+            }
+            if (changed) prefs().edit().putString("profiles", profiles.toString()).apply()
+        } catch (e: Exception) { /* ignore */ }
+    }
+
+    private fun showDeviceBook(filter: String = "") {
+        val profiles = profilesJson()
+        val names = deviceNamesSorted().filter {
+            filter.isEmpty() || it.contains(filter, ignoreCase = true)
+        }
+        if (names.isEmpty()) {
+            setStatus(t("Device Book খালি। আগে ডিভাইস সেভ করুন।", "Device Book is empty. Save a device first."))
+            return
+        }
+        val labels = names.map { name ->
+            val profile = profiles.optJSONObject(name)
+            val fav = if (profile?.optBoolean("fav", false) == true) "⭐ " else ""
+            val last = profile?.optLong("lastConnected", 0L) ?: 0L
+            val lastText = if (last > 0L)
+                " • " + SimpleDateFormat("dd MMM HH:mm", Locale.US).format(Date(last)) else ""
+            fav + name + lastText
+        }
+        AlertDialog.Builder(this)
+            .setTitle(t("📖 Device Book", "📖 Device Book"))
+            .setItems(labels.toTypedArray()) { _, which -> showDeviceActions(names[which]) }
+            .setNeutralButton(t("🔍 খুঁজুন", "🔍 Search")) { _, _ ->
+                val input = field(t("নামের অংশ লিখুন", "Type part of the name"))
+                AlertDialog.Builder(this)
+                    .setTitle(t("ডিভাইস খুঁজুন", "Search devices"))
+                    .setView(input)
+                    .setPositiveButton(t("খুঁজুন", "Search")) { _, _ ->
+                        showDeviceBook(input.text.toString().trim())
+                    }
+                    .setNegativeButton(t("বন্ধ", "Close"), null)
+                    .show()
+            }
+            .setNegativeButton(t("বন্ধ", "Close"), null)
+            .show()
+    }
+
+    private fun loadDevice(name: String): Boolean {
+        val profile = profilesJson().optJSONObject(name) ?: return false
+        codeField.setText(profile.optString("code"))
+        passwordField.setText(profile.optString("password"))
+        if (::ctrlCodeField.isInitialized) ctrlCodeField.setText(profile.optString("code"))
+        if (::ctrlPinField.isInitialized) ctrlPinField.setText(profile.optString("password"))
+        profileNameField.setText(name)
+        saveSettings()
+        return true
+    }
+
+    private fun showDeviceActions(name: String) {
+        val profile = profilesJson().optJSONObject(name) ?: return
+        val isFav = profile.optBoolean("fav", false)
+        val notes = profile.optString("notes", "")
+        val actions = arrayOf(
+            t("▶ এখনই কানেক্ট (এক ট্যাপ)", "▶ Connect now (one tap)"),
+            t("শুধু লোড করুন", "Load only"),
+            if (isFav) t("⭐ প্রিয় থেকে সরান", "⭐ Remove favorite") else t("⭐ প্রিয় করুন", "⭐ Make favorite"),
+            t("📝 নোট লিখুন/দেখুন", "📝 Edit notes"),
+            t("🗑 মুছুন", "🗑 Delete")
+        )
+        AlertDialog.Builder(this)
+            .setTitle(name + if (notes.isNotEmpty()) "\n📝 $notes" else "")
+            .setItems(actions) { _, which ->
+                when (which) {
+                    0 -> {
+                        if (loadDevice(name)) {
+                            selectTab(1)
+                            if (controllerSocket != null || controllerConnecting) {
+                                disconnectController()
+                                mainHandler.postDelayed({ connectController() }, 700L)
+                            } else connectController()
+                        }
+                    }
+                    1 -> {
+                        loadDevice(name)
+                        setStatus(t("ডিভাইস লোড হয়েছে: $name", "Device loaded: $name"))
+                    }
+                    2 -> {
+                        val profiles = profilesJson()
+                        profiles.optJSONObject(name)?.put("fav", !isFav)
+                        prefs().edit().putString("profiles", profiles.toString()).apply()
+                        showDeviceBook()
+                    }
+                    3 -> {
+                        val input = field(t("এই ডিভাইস সম্পর্কে নোট", "Notes about this device"))
+                        input.setText(notes)
+                        AlertDialog.Builder(this)
+                            .setTitle(name)
+                            .setView(input)
+                            .setPositiveButton(t("সেভ", "Save")) { _, _ ->
+                                val profiles = profilesJson()
+                                profiles.optJSONObject(name)?.put("notes", input.text.toString().take(300))
+                                prefs().edit().putString("profiles", profiles.toString()).apply()
+                                setStatus(t("নোট সেভ হয়েছে।", "Notes saved."))
+                            }
+                            .setNegativeButton(t("বন্ধ", "Close"), null)
+                            .show()
+                    }
+                    4 -> showDeleteProfile(listOf(name))
+                }
+            }
+            .setNegativeButton(t("বন্ধ", "Close"), null)
+            .show()
+    }
+
+    // ---- Remote job tools ----
+    private fun jobElapsedSec(): Long {
+        val p = prefs()
+        val accum = p.getLong("job_accum_sec", 0L)
+        val start = p.getLong("job_start_ms", 0L)
+        return accum + if (start > 0L) (System.currentTimeMillis() - start) / 1000L else 0L
+    }
+
+    private fun jobRate(): Double =
+        (rateField?.text?.toString()?.toDoubleOrNull()
+            ?: prefs().getString("job_rate", "300")?.toDoubleOrNull() ?: 300.0)
+            .coerceIn(0.0, 1000000.0)
+
+    private fun refreshJobView() {
+        val view = jobView ?: return
+        val elapsed = jobElapsedSec()
+        val bill = elapsed / 3600.0 * jobRate()
+        val running = prefs().getLong("job_start_ms", 0L) > 0L
+        view.text =
+            t("কাজের সময়: ${formatDuration(elapsed)}${if (running) " ▶ চলছে" else ""} • ",
+                "Job time: ${formatDuration(elapsed)}${if (running) " ▶ running" else ""} • ") +
+            t("বিল এখন পর্যন্ত: ৳${String.format(Locale.US, "%.2f", bill)}",
+                "Bill so far: BDT ${String.format(Locale.US, "%.2f", bill)}")
+    }
+
+    private fun startJobTimer() {
+        val p = prefs()
+        if (p.getLong("job_start_ms", 0L) > 0L) {
+            setStatus(t("কাজের টাইমার ইতিমধ্যে চলছে।", "Job timer already running."))
+            return
+        }
+        p.edit().putLong("job_start_ms", System.currentTimeMillis())
+            .putString("job_rate", rateField?.text.toString()).apply()
+        addLog("Job timer started")
+        setStatus(t("▶ কাজের টাইমার শুরু।", "▶ Job timer started."))
+        refreshJobView()
+    }
+
+    private fun pauseJobTimer() {
+        val p = prefs()
+        val start = p.getLong("job_start_ms", 0L)
+        if (start <= 0L) {
+            setStatus(t("টাইমার চলছে না।", "Timer is not running."))
+            return
+        }
+        p.edit()
+            .putLong("job_accum_sec", p.getLong("job_accum_sec", 0L) +
+                (System.currentTimeMillis() - start) / 1000L)
+            .putLong("job_start_ms", 0L)
+            .apply()
+        addLog("Job timer paused at ${formatDuration(jobElapsedSec())}")
+        refreshJobView()
+    }
+
+    private fun billSummaryText(): String {
+        val elapsed = jobElapsedSec()
+        val rate = jobRate()
+        val bill = elapsed / 3600.0 * rate
+        val notes = jobNotesField?.text?.toString()?.trim().orEmpty()
+        val device = profileNameField.text.toString().trim()
+        return "🧾 CTH Remote Support — কাজের বিল\n" +
+            (if (device.isNotEmpty()) "ডিভাইস/ক্লায়েন্ট: $device\n" else "") +
+            "তারিখ: ${SimpleDateFormat("dd MMM yyyy, HH:mm", Locale.US).format(Date())}\n" +
+            "কাজের সময়: ${formatDuration(elapsed)}\n" +
+            "রেট: ৳${String.format(Locale.US, "%.0f", rate)}/ঘণ্টা\n" +
+            "মোট বিল: ৳${String.format(Locale.US, "%.2f", bill)}\n" +
+            (if (notes.isNotEmpty()) "নোট: $notes\n" else "") +
+            "— MEHEBUB HASAN SHIMUL"
+    }
+
+    private fun showBillSummary() {
+        val text = billSummaryText()
+        AlertDialog.Builder(this)
+            .setTitle(t("🧾 বিল সারাংশ", "🧾 Bill summary"))
+            .setMessage(text)
+            .setPositiveButton(t("📋 কপি", "📋 Copy")) { _, _ ->
+                val clipboard = getSystemService(ClipboardManager::class.java)
+                clipboard.setPrimaryClip(ClipData.newPlainText("CTH bill", text))
+                setStatus(t("বিল কপি হয়েছে।", "Bill copied."))
+            }
+            .setNeutralButton(t("↗ Share", "↗ Share")) { _, _ -> shareText(text) }
+            .setNegativeButton(t("বন্ধ", "Close"), null)
+            .show()
+    }
+
+    private fun shareText(text: String) {
+        try {
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, text)
+            }
+            startActivity(Intent.createChooser(intent, t("Share করুন", "Share")))
+        } catch (e: Exception) {
+            setStatus(t("Share করা যায়নি।", "Could not share."))
+        }
+    }
+
+    private fun checklistArray(): JSONArray = try {
+        JSONArray(prefs().getString("job_checklist", "[]") ?: "[]")
+    } catch (e: Exception) { JSONArray() }
+
+    private fun saveChecklist(array: JSONArray) {
+        prefs().edit().putString("job_checklist", array.toString()).apply()
+    }
+
+    private fun showChecklistTemplates() {
+        val templates = linkedMapOf(
+            t("সাধারণ সাপোর্ট", "General support") to listOf(
+                "সমস্যা শুনুন ও নোট করুন", "স্ক্রিন দেখে সমস্যা যাচাই", "সমাধান করুন",
+                "ক্লায়েন্টকে দেখিয়ে নিশ্চিত করুন", "বিল সারাংশ পাঠান"),
+            t("সফটওয়্যার ইনস্টল", "Software install") to listOf(
+                "Storage জায়গা চেক", "অ্যাপ ইনস্টল", "Permission সেটআপ",
+                "খুলে টেস্ট", "ব্যবহার শেখানো"),
+            t("নেটওয়ার্ক সমস্যা", "Network problem") to listOf(
+                "Wi-Fi/ডাটা চেক", "Router restart পরামর্শ", "Speed টেস্ট",
+                "DNS সেটিংস চেক", "আবার কানেক্ট টেস্ট")
+        )
+        val names = templates.keys.toList()
+        AlertDialog.Builder(this)
+            .setTitle(t("📋 Checklist template", "📋 Checklist templates"))
+            .setItems(names.toTypedArray()) { _, which ->
+                val array = checklistArray()
+                for (item in templates[names[which]].orEmpty()) {
+                    array.put(JSONObject().put("text", item).put("done", false))
+                }
+                saveChecklist(array)
+                showChecklist()
+            }
+            .setNegativeButton(t("বন্ধ", "Close"), null)
+            .show()
+    }
+
+    private fun showChecklist() {
+        val array = checklistArray()
+        if (array.length() == 0) {
+            AlertDialog.Builder(this)
+                .setTitle(t("✅ Checklist", "✅ Checklist"))
+                .setMessage(t("Checklist খালি। Template থেকে যোগ করুন বা নতুন আইটেম লিখুন।",
+                    "Checklist is empty. Add from a template or write a new item."))
+                .setPositiveButton(t("📋 Template", "📋 Templates")) { _, _ -> showChecklistTemplates() }
+                .setNeutralButton(t("➕ নতুন আইটেম", "➕ New item")) { _, _ -> addChecklistItem() }
+                .setNegativeButton(t("বন্ধ", "Close"), null)
+                .show()
+            return
+        }
+        val labels = (0 until array.length()).map { i ->
+            val item = array.optJSONObject(i)
+            (if (item?.optBoolean("done", false) == true) "☑ " else "☐ ") +
+                (item?.optString("text") ?: "")
+        }
+        AlertDialog.Builder(this)
+            .setTitle(t("✅ Checklist (ট্যাপে done/undone)", "✅ Checklist (tap to toggle)"))
+            .setItems(labels.toTypedArray()) { _, which ->
+                val item = array.optJSONObject(which)
+                if (item != null) {
+                    item.put("done", !item.optBoolean("done", false))
+                    saveChecklist(array)
+                }
+                showChecklist()
+            }
+            .setPositiveButton(t("➕ নতুন", "➕ Add")) { _, _ -> addChecklistItem() }
+            .setNeutralButton(t("🧹 Done মুছুন", "🧹 Clear done")) { _, _ ->
+                val kept = JSONArray()
+                for (i in 0 until array.length()) {
+                    val item = array.optJSONObject(i) ?: continue
+                    if (!item.optBoolean("done", false)) kept.put(item)
+                }
+                saveChecklist(kept)
+                showChecklist()
+            }
+            .setNegativeButton(t("বন্ধ", "Close"), null)
+            .show()
+    }
+
+    private fun addChecklistItem() {
+        val input = field(t("কাজের ধাপ লিখুন", "Write the task step"))
+        AlertDialog.Builder(this)
+            .setTitle(t("➕ Checklist আইটেম", "➕ Checklist item"))
+            .setView(input)
+            .setPositiveButton(t("যোগ করুন", "Add")) { _, _ ->
+                val text = input.text.toString().trim()
+                if (text.isNotEmpty()) {
+                    val array = checklistArray()
+                    array.put(JSONObject().put("text", text.take(160)).put("done", false))
+                    saveChecklist(array)
+                }
+                showChecklist()
+            }
+            .setNegativeButton(t("বন্ধ", "Close"), null)
+            .show()
+    }
+
+    private fun auditLogText(): String {
+        val array = try {
+            JSONArray(prefs().getString("log", "[]") ?: "[]")
+        } catch (e: Exception) { JSONArray() }
+        val lines = (0 until array.length()).map { array.optString(it) }
+        return "CTH Remote Support — Audit Log\n" +
+            "Exported: ${SimpleDateFormat("dd MMM yyyy, HH:mm", Locale.US).format(Date())}\n" +
+            "Sessions: ${prefs().getInt("stat_sessions", 0)} • " +
+            "Total time: ${formatDuration(prefs().getLong("stat_total_sec", 0L))}\n\n" +
+            if (lines.isEmpty()) "(empty)" else lines.joinToString("\n")
+    }
+
+    private fun shareAuditLog() = shareText(auditLogText())
+
+    private fun saveAuditLog() {
+        val name = "cth-audit-log-${System.currentTimeMillis()}.txt"
+        val saved = saveBytesToDownloads(name, auditLogText().toByteArray(), "text/plain")
+        setStatus(if (saved) t("Audit log সেভ হয়েছে Downloads-এ: $name", "Audit log saved: $name")
+            else t("Audit log সেভ হয়নি।", "Audit log save failed."))
+    }
+
+    // ---- Annotation ----
+    private fun toggleAnnotate() {
+        val view = annotationView ?: return
+        view.drawingEnabled = !view.drawingEnabled
+        annotateButton?.text = if (view.drawingEnabled)
+            t("✏️ আঁকা চলছে (বন্ধ করতে চাপুন)", "✏️ Drawing ON (tap to stop)")
+        else t("✏️ আঁকুন (Annotation)", "✏️ Annotate")
+        setStatus(if (view.drawingEnabled)
+            t("স্ক্রিনের উপর আঙুল দিয়ে আঁকুন। আঁকা শুধু এই ফোনেই থাকবে।",
+                "Draw on the screen with your finger. Drawing stays on this phone.")
+        else t("আঁকা বন্ধ। এখন ট্যাপ/সোয়াইপ কন্ট্রোল চলবে।", "Drawing off. Tap/swipe control is back."))
+    }
+
+    private fun saveAnnotatedScreenshot(share: Boolean) {
+        val bitmap = lastBitmap
+        if (bitmap == null) {
+            setStatus(t("আগে স্ক্রিন আসতে দাও।", "Wait for the screen first."))
+            return
+        }
+        val composed = annotationView?.compositeOnto(bitmap) ?: bitmap
+        val name = "cth-annotated-${System.currentTimeMillis()}.jpg"
+        val out = ByteArrayOutputStream()
+        composed.compress(Bitmap.CompressFormat.JPEG, 92, out)
+        val bytes = out.toByteArray()
+        if (!share) {
+            val saved = saveBytesToDownloads(name, bytes, "image/jpeg")
+            setStatus(if (saved) t("আঁকাসহ Screenshot সেভ হয়েছে: $name", "Annotated screenshot saved: $name")
+                else t("সেভ হয়নি।", "Save failed."))
+            return
+        }
+        try {
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, name)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES)
+                }
+            }
+            val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: throw Exception("insert failed")
+            contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "image/jpeg"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(intent, t("Screenshot share করুন", "Share screenshot")))
+        } catch (e: Exception) {
+            setStatus(t("Share করা যায়নি।", "Could not share."))
+        }
+    }
+
+    // ---- Adaptive quality / bandwidth saver / idle ----
+    private fun applyQualityStep(step: Int) {
+        val presets = listOf(
+            intArrayOf(4, 40, 480), intArrayOf(8, 55, 720),
+            intArrayOf(12, 70, 960), intArrayOf(16, 85, 1080)
+        )
+        val preset = presets[step.coerceIn(0, 3)]
+        sendQualityPreset(preset[0], preset[1], preset[2])
+    }
+
+    private fun maybeAutoQuality(fpsNow: Int, kbNow: Long) {
+        if (!controllerWanted || !hostPresent || controllerSocket == null) return
+        val p = prefs()
+        if (p.getBoolean("bandwidth_saver", false)) return
+        if (!p.getBoolean("auto_quality", true)) return
+        val now = System.currentTimeMillis()
+        if (now - lastAutoQualityMs < 10000L) return
+        when {
+            (latencyMs > 450 || kbNow > 420) && qualityStep > 0 -> {
+                lastAutoQualityMs = now
+                applyQualityStep(qualityStep - 1)
+                setStatus(t("🎚 কানেকশন ধীর — quality কমানো হলো যাতে স্ক্রিন আটকে না যায়।",
+                    "🎚 Slow connection — quality lowered to keep the screen smooth."))
+            }
+            latencyMs in 0..140 && fpsNow in 1..6 && qualityStep < 2 -> {
+                lastAutoQualityMs = now
+                applyQualityStep(qualityStep + 1)
+            }
+        }
+    }
+
+    private fun cycleIdleDisconnect() {
+        val options = listOf(0, 5, 10, 15, 30)
+        val current = prefs().getInt("idle_min", 0)
+        val next = options[(options.indexOf(current) + 1) % options.size]
+        prefs().edit().putInt("idle_min", next).apply()
+        updateIdleButton()
+    }
+
+    private fun updateIdleButton() {
+        val minutes = prefs().getInt("idle_min", 0)
+        idleButton?.text = if (minutes == 0)
+            t("⏳ Idle auto-disconnect: OFF (বদলাতে চাপুন)", "⏳ Idle auto-disconnect: OFF (tap to change)")
+        else t("⏳ Idle auto-disconnect: $minutes মিনিট (বদলাতে চাপুন)",
+            "⏳ Idle auto-disconnect: $minutes min (tap to change)")
+    }
+
+    private fun maybeIdleDisconnect() {
+        val minutes = prefs().getInt("idle_min", 0)
+        if (minutes <= 0 || !controllerWanted || sessionStartMs <= 0L) return
+        if (System.currentTimeMillis() - lastActivityMs > minutes * 60_000L) {
+            addLog("Idle auto-disconnect after $minutes min")
+            disconnectController()
+            setStatus(t("⏳ $minutes মিনিট কোনো কাজ হয়নি — নিরাপত্তার জন্য কানেকশন বন্ধ করা হলো।",
+                "⏳ Idle for $minutes min — disconnected for safety."))
+        }
+    }
+
+    // ---- Security pro ----
+    private fun rotatePin() {
+        AlertDialog.Builder(this)
+            .setTitle(t("🔐 নতুন কোড/PIN বানাবেন?", "🔐 Create new code/PIN?"))
+            .setMessage(t(
+                "পুরোনো কোড, PIN আর QR আর কাজ করবে না। Host চললে Stop করে নতুন কোড দিয়ে আবার শুরু করতে হবে।",
+                "The old code, PIN and QR will stop working. If Host is running, Stop it and start again with the new code."))
+            .setPositiveButton(t("হ্যাঁ, নতুন বানান", "Yes, rotate")) { _, _ ->
+                val random = java.security.SecureRandom()
+                val code = String.format(Locale.US, "%06d", random.nextInt(1000000))
+                val pin = String.format(Locale.US, "%04d", random.nextInt(10000))
+                prefs().edit().putString("code", code).putString("password", pin).apply()
+                codeField.setText(code)
+                passwordField.setText(pin)
+                if (::ctrlCodeField.isInitialized) ctrlCodeField.setText(code)
+                if (::ctrlPinField.isInitialized) ctrlPinField.setText(pin)
+                easyCodeView?.text = t("কোড: ", "Code: ") + code
+                easyPinView?.text = "PIN: " + pin
+                easyQrView?.setImageBitmap(makeQrBitmap(code, pin))
+                easyHostPanel?.visibility = View.VISIBLE
+                addLog("Code/PIN rotated")
+                setStatus(t("✅ নতুন কোড/PIN তৈরি। পুরোনো QR বাতিল — নতুন QR স্ক্যান করুন।",
+                    "✅ New code/PIN created. Old QR is invalid — scan the new QR."))
+            }
+            .setNegativeButton(t("না", "No"), null)
+            .show()
+    }
+
+    private fun showApprovalDialog(controllerName: String) {
+        AlertDialog.Builder(this)
+            .setTitle(t("🛡 কানেকশনের অনুমতি", "🛡 Connection approval"))
+            .setMessage(t(
+                "‘$controllerName’ এই ফোনে কানেক্ট হতে চায়। অনুমতি দিলে সে স্ক্রিন দেখতে ও কন্ট্রোল করতে পারবে।",
+                "‘$controllerName’ wants to connect to this phone. If approved, they can view and control the screen."))
+            .setPositiveButton(t("✅ অনুমতি দিন", "✅ Approve")) { _, _ ->
+                HostService.instance?.approveController()
+            }
+            .setNegativeButton(t("❌ না", "❌ Reject")) { _, _ ->
+                HostService.instance?.rejectController()
+            }
+            .show()
+    }
+
+    private fun sendMacro(name: String) {
+        sendControlAction("macro", JSONObject().put("name", name))
+        setStatus(t("Host ফোনে খোলা হচ্ছে: $name", "Opening on host: $name"))
+    }
+
     companion object {
         private const val REQUEST_CAPTURE = 42
         private const val REQUEST_FILE_CONTROLLER = 43
         private const val REQUEST_FILE_HOST = 44
         private const val REQUEST_QR_SCAN = 45
+        private const val UPDATE_VERSION_URL =
+            "https://raw.githubusercontent.com/mehebubhasanshimul/cth-remote-support/main/version.json"
     }
 }

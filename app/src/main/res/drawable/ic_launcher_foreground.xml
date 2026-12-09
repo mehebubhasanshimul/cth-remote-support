@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Adaptive icon foreground: emerald phone/shield glyph with signal arcs,
+     amber bolt and a white remote cursor. All artwork stays inside the
+     18..90 safe zone so circle/squircle masks never clip it. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Phone body -->
+    <path
+        android:fillColor="#0D2B4A"
+        android:strokeColor="#00E5A0"
+        android:strokeWidth="4.5"
+        android:pathData="M42,26h24a7,7 0,0 1,7 7v42a7,7 0,0 1,-7 7h-24a7,7 0,0 1,-7 -7v-42a7,7 0,0 1,7 -7z" />
+    <!-- Phone screen sheen -->
+    <path
+        android:fillColor="#14507A"
+        android:pathData="M40,33h28v22l-28,14z" />
+    <!-- Speaker dot -->
+    <path
+        android:fillColor="#00E5A0"
+        android:pathData="M54,77m-2.2,0a2.2,2.2 0,1 1,4.4 0a2.2,2.2 0,1 1,-4.4 0" />
+    <!-- Amber bolt (power / fast connect) -->
+    <path
+        android:fillColor="#FFC400"
+        android:pathData="M57.5,36 L45,55h7.5 L49,69 L63,48.5h-8z" />
+    <!-- Signal arcs, top-right -->
+    <path
+        android:fillColor="#00E5A0"
+        android:pathData="M76,30a10,10 0,0 1,7 7l-3.4,1.6a6.6,6.6 0,0 0,-4.6 -4.6z" />
+    <path
+        android:fillColor="#00C2FF"
+        android:pathData="M76,22.5a17.5,17.5 0,0 1,12.5 12.5l-3.4,1.6a14,14 0,0 0,-10.7 -10.7z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M75,37m-2.4,0a2.4,2.4 0,1 1,4.8 0a2.4,2.4 0,1 1,-4.8 0" />
+    <!-- Remote cursor, bottom-right -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:strokeColor="#0A1030"
+        android:strokeWidth="1.6"
+        android:strokeLineJoin="round"
+        android:pathData="M66,66 L84,76 L76.5,78.5 L80,86 L76,88 L72.5,80.5 L66,85z" />
+</vector>

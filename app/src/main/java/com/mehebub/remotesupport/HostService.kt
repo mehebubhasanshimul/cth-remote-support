@@ -33,6 +33,7 @@ import android.os.PowerManager
 import android.os.StatFs
 import android.os.SystemClock
 import android.provider.MediaStore
+import android.provider.Settings
 import android.util.Base64
 import android.util.DisplayMetrics
 import android.view.WindowManager
@@ -52,7 +53,7 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Host mode foreground service (v2.1).
+ * Host mode foreground service (v3.0.0 Pro).
  *
  * Consent boundaries (unchanged from v1):
  * - Screen capture only starts from the explicit Android MediaProjection
@@ -99,6 +100,10 @@ class HostService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var statusText = "Starting…"
     @Volatile private var torchOn = false
+    // v3.0.0 security pro: optional session approval (default OFF).
+    @Volatile private var approvalPending = false
+    @Volatile private var controllerApproved = true
+    @Volatile private var trustedControllerName = ""
 
     // Incoming file transfer (explicit accept required)
     private var pendingFileId: String? = null
@@ -145,6 +150,8 @@ class HostService : Service() {
             }
             ACTION_FILE_ACCEPT -> { acceptIncomingFile(); return START_STICKY }
             ACTION_FILE_REJECT -> { rejectIncomingFile(); return START_STICKY }
+            ACTION_APPROVE -> { approveController(); return START_STICKY }
+            ACTION_REJECT_HOST -> { rejectController(); return START_STICKY }
         }
 
         val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, 0) ?: 0
@@ -407,11 +414,29 @@ class HostService : Service() {
             }
             "peer" -> {
                 controllerPresent = json.optBoolean("present", false)
-                setStatus(
-                    if (controllerPresent) "Controller connected."
-                    else "Controller disconnected. Host still running, waiting…"
-                )
-                if (controllerPresent) { sendDeviceInfo(); if (projection == null) sendScreenConsentAck() }
+                if (controllerPresent) {
+                    val approvalOn = getSharedPreferences("settings", Context.MODE_PRIVATE)
+                        .getBoolean("host_approval", false)
+                    if (approvalOn) {
+                        controllerApproved = false
+                        approvalPending = true
+                        sendJson(JSONObject().put("type", "ack").put("what", "approval")
+                            .put("approved", false))
+                        setStatus("Controller অনুমতির অপেক্ষায় — notification বা অ্যাপে Approve করুন।")
+                        approvalListener?.invoke(
+                            trustedControllerName.ifEmpty { "Controller" })
+                    } else {
+                        controllerApproved = true
+                        approvalPending = false
+                        setStatus("Controller connected.")
+                    }
+                    sendDeviceInfo()
+                    if (projection == null) sendScreenConsentAck()
+                } else {
+                    approvalPending = false
+                    controllerApproved = true
+                    setStatus("Controller disconnected. Host still running, waiting…")
+                }
             }
             "error" -> {
                 // Stop retrying wrong credentials; wait for the user to
@@ -458,9 +483,60 @@ class HostService : Service() {
     // Controller commands
     // ------------------------------------------------------------------
 
+    fun approveController() {
+        controllerApproved = true
+        approvalPending = false
+        sendJson(JSONObject().put("type", "ack").put("what", "approval").put("approved", true))
+        setStatus("Controller approved" +
+            if (trustedControllerName.isNotEmpty()) ": $trustedControllerName" else ".")
+    }
+
+    fun rejectController() {
+        controllerApproved = false
+        approvalPending = false
+        sendJson(JSONObject().put("type", "ack").put("what", "approval").put("approved", false))
+        setStatus("Controller rejected. Host still running, waiting…")
+    }
+
+    private fun openMacro(name: String) {
+        val action = when (name) {
+            "wifi" -> Settings.ACTION_WIFI_SETTINGS
+            "bluetooth" -> Settings.ACTION_BLUETOOTH_SETTINGS
+            "display" -> Settings.ACTION_DISPLAY_SETTINGS
+            "sound" -> Settings.ACTION_SOUND_SETTINGS
+            else -> Settings.ACTION_SETTINGS
+        }
+        try {
+            startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            sendJson(JSONObject().put("type", "ack").put("what", "macro").put("name", name))
+        } catch (e: Exception) { /* ignore */ }
+    }
+
     private fun handleControl(json: JSONObject) {
+        val action = json.optString("action")
+        if (action == "hello") {
+            trustedControllerName = json.optString("name").take(40)
+            val ownName = getSharedPreferences("settings", Context.MODE_PRIVATE)
+                .getString("controller_name", "").orEmpty().trim()
+                .ifEmpty { (Build.MANUFACTURER + " " + Build.MODEL).trim() }
+            sendJson(JSONObject().put("type", "ack").put("what", "hello").put("name", ownName))
+            if (approvalPending) {
+                setStatus("‘$trustedControllerName’ অনুমতির অপেক্ষায় — Approve করুন।")
+                approvalListener?.invoke(trustedControllerName.ifEmpty { "Controller" })
+            } else if (controllerPresent) {
+                setStatus("Controller connected: $trustedControllerName")
+            }
+            return
+        }
+        if (approvalPending && !controllerApproved) {
+            // Blocked until the phone owner approves this session.
+            sendJson(JSONObject().put("type", "ack").put("what", "approval")
+                .put("approved", false))
+            return
+        }
         val service = RemoteAccessibilityService.instance
-        when (json.optString("action")) {
+        when (action) {
+            "macro" -> openMacro(json.optString("name"))
             "tap" -> service?.tap(json.optDouble("x", 0.5).toFloat(), json.optDouble("y", 0.5).toFloat())
             "longpress" -> service?.longPress(json.optDouble("x", 0.5).toFloat(), json.optDouble("y", 0.5).toFloat())
             "swipe" -> service?.swipe(
@@ -939,6 +1015,22 @@ class HostService : Service() {
             .setOngoing(true)
             .setContentIntent(openIntent)
             .addAction(Notification.Action.Builder(null, "Stop", stopIntent).build())
+            .apply {
+                if (approvalPending) {
+                    val approveIntent = PendingIntent.getService(
+                        this@HostService, 5,
+                        Intent(this@HostService, HostService::class.java).setAction(ACTION_APPROVE),
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    )
+                    val rejectIntent = PendingIntent.getService(
+                        this@HostService, 6,
+                        Intent(this@HostService, HostService::class.java).setAction(ACTION_REJECT_HOST),
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    )
+                    addAction(Notification.Action.Builder(null, "Approve", approveIntent).build())
+                    addAction(Notification.Action.Builder(null, "Reject", rejectIntent).build())
+                }
+            }
             .build()
     }
 
@@ -1043,6 +1135,8 @@ class HostService : Service() {
         const val ACTION_BOOT_START = "com.mehebub.remotesupport.BOOT_START_HOST"
         const val ACTION_FILE_ACCEPT = "com.mehebub.remotesupport.FILE_ACCEPT"
         const val ACTION_FILE_REJECT = "com.mehebub.remotesupport.FILE_REJECT"
+        const val ACTION_APPROVE = "com.mehebub.remotesupport.APPROVE_CONTROLLER"
+        const val ACTION_REJECT_HOST = "com.mehebub.remotesupport.REJECT_CONTROLLER"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_DATA = "data"
         const val EXTRA_SERVER_URL = "server_url"
@@ -1061,6 +1155,7 @@ class HostService : Service() {
         @Volatile var statusListener: ((String) -> Unit)? = null
         @Volatile var chatListener: ((String) -> Unit)? = null
         @Volatile var fileOfferListener: ((String, Long) -> Unit)? = null
+        @Volatile var approvalListener: ((String) -> Unit)? = null
 
         fun start(
             context: Context, resultCode: Int, data: Intent,
