@@ -1,0 +1,1449 @@
+package com.mehebub.remotesupport
+
+import android.Manifest
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.ComponentName
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.provider.MediaStore
+import android.provider.Settings
+import android.text.InputType
+import android.util.Base64
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.Switch
+import android.widget.TextView
+import android.widget.Toast
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+import kotlin.math.min
+
+/**
+ * CTH Remote Support v2 — one APK, two modes.
+ * Host (home phone): explicit MediaProjection consent, visible foreground
+ * service notification, optional auto-minimize to Home after Start.
+ * Controller (Mehebub's phone): fullscreen live screen, camera view,
+ * notifications panel, full toolbar, file transfer, chat, device info.
+ * Nothing is hidden: launcher icon, session notification and Android
+ * screen-capture/camera indicators always remain visible.
+ * Developer: MEHEBUB HASAN SHIMUL
+ */
+class MainActivity : Activity() {
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val client = OkHttpClient.Builder().pingInterval(20, TimeUnit.SECONDS).build()
+
+    // Views
+    private lateinit var serverField: EditText
+    private lateinit var codeField: EditText
+    private lateinit var passwordField: EditText
+    private lateinit var profileNameField: EditText
+    private lateinit var fpsField: EditText
+    private lateinit var qualityField: EditText
+    private lateinit var reconnectField: EditText
+    private lateinit var chatField: EditText
+    private lateinit var statusView: TextView
+    private lateinit var statsView: TextView
+    private lateinit var infoView: TextView
+    private lateinit var notifView: TextView
+    private lateinit var screenView: ImageView
+    private lateinit var cameraView: ImageView
+    private lateinit var screenFrame: FrameLayout
+    private lateinit var exitFsButton: Button
+    private lateinit var resolutionButton: Button
+    private lateinit var accentButton: Button
+    private var dashboardSections = mutableListOf<View>()
+    private var controllerCard: LinearLayout? = null
+    private var screenFrameIndex = -1
+    private var keepAwakeSwitch: Switch? = null
+    private var autoMinimizeSwitch: Switch? = null
+    private var confirmControlSwitch: Switch? = null
+    private var forwardNotifSwitch: Switch? = null
+
+    // Controller state
+    @Volatile private var controllerWanted = false
+    @Volatile private var controllerSocket: WebSocket? = null
+    private var controllerAttempt = 0
+    private var controllerGeneration = 0
+    @Volatile private var lastBitmap: Bitmap? = null
+    private var hostPresent = false
+    private var controlConfirmed = false
+    private var sessionStartMs = 0L
+    private var framesThisSecond = 0
+    private var bytesThisSecond = 0L
+    private var latencyMs = -1L
+    private var fullscreen = false
+    private var torchOn = false
+    private var cameraMode = "off" // off | front | back
+
+    // Controller incoming file
+    private var incomingFileId: String? = null
+    private var incomingFileName = ""
+    private val incomingChunks = mutableMapOf<Int, ByteArray>()
+    private var incomingExpected = 0
+    // Controller outgoing file
+    private var outgoingFileId: String? = null
+    private var outgoingBytes: ByteArray? = null
+    private var outgoingName = ""
+
+    private val statsTicker = object : Runnable {
+        override fun run() {
+            updateStats()
+            if (controllerWanted) {
+                sendRaw(JSONObject().put("type", "ping").put("t", System.currentTimeMillis()))
+            }
+            mainHandler.postDelayed(this, 1000L)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        buildUi()
+        loadSettings()
+        requestNotificationPermission()
+        HostService.statusListener = { text -> runOnUiThread { setStatus(text) } }
+        HostService.chatListener = { msg -> runOnUiThread { addLog("Chat from controller: $msg") } }
+        HostService.fileOfferListener = { name, size ->
+            runOnUiThread { showHostFileOfferDialog(name, size) }
+        }
+        mainHandler.post(statsTicker)
+    }
+
+    override fun onDestroy() {
+        HostService.statusListener = null
+        HostService.chatListener = null
+        HostService.fileOfferListener = null
+        mainHandler.removeCallbacks(statsTicker)
+        super.onDestroy()
+    }
+
+    // ------------------------------------------------------------------
+    // Language (BN/EN for main labels) + accent
+    // ------------------------------------------------------------------
+
+    private fun lang(): String = prefs().getString("lang", "bn") ?: "bn"
+    private fun t(bn: String, en: String): String = if (lang() == "en") en else bn
+
+    private fun accentColor(): Int =
+        prefs().getInt("accent", Color.parseColor("#00E5A0"))
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun card(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = GradientDrawable().apply {
+            setColor(Color.parseColor("#16183A"))
+            cornerRadius = dp(16).toFloat()
+            setStroke(dp(1), Color.parseColor("#2A2D5C"))
+        }
+        setPadding(dp(14), dp(10), dp(14), dp(14))
+        layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
+            setMargins(0, dp(8), 0, dp(8))
+        }
+    }
+
+    private fun label(text: String, size: Float = 15f, bold: Boolean = false): TextView =
+        TextView(this).apply {
+            this.text = text
+            textSize = size
+            setTextColor(Color.WHITE)
+            if (bold) setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, dp(8), 0, dp(4))
+        }
+
+    private fun smallLabel(text: String): TextView = label(text, 13f).apply {
+        setTextColor(Color.parseColor("#B9BDE0"))
+    }
+
+    private fun field(hint: String, inputType: Int = InputType.TYPE_CLASS_TEXT): EditText =
+        EditText(this).apply {
+            this.hint = hint
+            this.inputType = inputType
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#8A8FB3"))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#1F2148"))
+                cornerRadius = dp(10).toFloat()
+            }
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, dp(4), 0, dp(4)) }
+        }
+
+    private fun button(text: String, primary: Boolean = false, onClick: () -> Unit): Button =
+        Button(this).apply {
+            this.text = text
+            isAllCaps = false
+            background = GradientDrawable().apply {
+                setColor(if (primary) accentColor() else Color.parseColor("#26295C"))
+                cornerRadius = dp(12).toFloat()
+            }
+            setTextColor(if (primary) Color.parseColor("#06130D") else Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, dp(4), 0, dp(4)) }
+            setOnClickListener { onClick() }
+        }
+
+    private fun rowButton(text: String, onClick: () -> Unit): Button =
+        button(text, false, onClick).apply {
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(2), dp(3), dp(2), dp(3)) }
+            textSize = 13f
+        }
+
+    private fun buttonRow(vararg buttons: Button): LinearLayout =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            for (b in buttons) addView(b)
+        }
+
+    private fun switchRow(text: String, initial: Boolean, onChange: (Boolean) -> Unit): Switch =
+        Switch(this).apply {
+            this.text = text
+            isChecked = initial
+            setTextColor(Color.WHITE)
+            setPadding(0, dp(6), 0, dp(6))
+            setOnCheckedChangeListener { _, checked -> onChange(checked) }
+        }
+
+    // ------------------------------------------------------------------
+    // Dashboard UI
+    // ------------------------------------------------------------------
+
+    private fun buildUi() {
+        dashboardSections.clear()
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(24))
+            setBackgroundColor(Color.parseColor("#0D0E26"))
+        }
+        fun section(view: View): View {
+            dashboardSections.add(view)
+            root.addView(view)
+            return view
+        }
+
+        // Header
+        val header = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        header.addView(label("CTH Remote Support", 26f, true))
+        header.addView(smallLabel("v2.0.0 • Developer: MEHEBUB HASAN SHIMUL"))
+        header.addView(
+            smallLabel(
+                t(
+                    "Host = বাসার ফোন (স্ক্রিন শেয়ার করবে)। Controller = তোমার ফোন (দেখবে ও কন্ট্রোল করবে)। দুই ফোনে একই Pairing Code + Password দাও।",
+                    "Host = home phone (shares screen). Controller = your phone (views & controls). Use the same Pairing Code + Password on both."
+                )
+            )
+        )
+        section(header)
+
+        // Status card
+        val statusCard = card()
+        statusCard.addView(label(t("📡 স্ট্যাটাস", "📡 Status"), 17f, true))
+        statusView = label(t("প্রস্তুত।", "Ready."), 14f)
+        statusCard.addView(statusView)
+        statsView = smallLabel("")
+        statusCard.addView(statsView)
+        section(statusCard)
+
+        // Connection / saved devices card
+        val connCard = card()
+        connCard.addView(label(t("🔗 কানেকশন ও সেভ করা ডিভাইস", "🔗 Connection & Saved Devices"), 17f, true))
+        connCard.addView(smallLabel("Relay server URL (wss://…)"))
+        serverField = field("wss://your-relay.onrender.com")
+        connCard.addView(serverField)
+        connCard.addView(smallLabel(t("Pairing code", "Pairing code")))
+        codeField = field("e.g. HOME1234")
+        connCard.addView(codeField)
+        connCard.addView(smallLabel("Password"))
+        passwordField = field(
+            t("শক্ত পাসওয়ার্ড", "Strong password"),
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        )
+        connCard.addView(passwordField)
+        profileNameField = field(t("ডিভাইসের নাম (যেমন: বাসার ফোন)", "Device name (e.g. Home phone)"))
+        connCard.addView(profileNameField)
+        connCard.addView(
+            buttonRow(
+                rowButton(t("💾 ডিভাইস সেভ", "💾 Save device")) { saveProfile() },
+                rowButton(t("📂 সেভ করা ডিভাইস", "📂 Saved devices")) { showProfiles() }
+            )
+        )
+        section(connCard)
+
+        // Host card
+        val hostCard = card()
+        hostCard.addView(label(t("🏠 HOST — বাসার ফোনে", "🏠 HOST — home phone"), 17f, true))
+        hostCard.addView(button(t("▶ Start Host (consent আসবে)", "▶ Start Host (consent will appear)"), true) { startHost() })
+        hostCard.addView(button(t("⏹ Stop Host", "⏹ Stop Host")) {
+            HostService.stop(this)
+            setStatus(t("Host বন্ধ করা হয়েছে।", "Host stopped."))
+            addLog("Host stopped")
+        })
+        hostCard.addView(
+            buttonRow(
+                rowButton("Accessibility") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
+                rowButton(t("Battery Unrestricted", "Battery Unrestricted")) { requestBatteryUnrestricted() }
+            )
+        )
+        hostCard.addView(
+            buttonRow(
+                rowButton(t("MIUI Autostart", "MIUI Autostart")) { openAutostartSettings() },
+                rowButton(t("📷 Camera permission", "📷 Camera permission")) { requestCameraPermission() }
+            )
+        )
+        hostCard.addView(
+            buttonRow(
+                rowButton(t("🔔 Notification access", "🔔 Notification access")) { openNotificationAccess() },
+                rowButton(t("📁 ফাইল পাঠাও (Host→Controller)", "📁 Send file (Host→Controller)")) { pickFile(REQUEST_FILE_HOST) }
+            )
+        )
+        hostCard.addView(
+            smallLabel(
+                t(
+                    "নোটিফিকেশন ফরওয়ার্ড: Android Settings-এ Notification access দিতে হবে এবং নিচের সেটিং ON করতে হবে (ডিফল্ট OFF)। ON থাকলে এই ফোনের নোটিফিকেশনের অ্যাপ/টাইটেল/টেক্সট/সময় Controller-এ যাবে।",
+                    "Notification forwarding: enable Notification access in Android Settings AND the setting below (default OFF). When ON, this phone's notification app/title/text/time go to the controller."
+                )
+            )
+        )
+        section(hostCard)
+
+        // Controller card
+        val ctrlCard = card()
+        controllerCard = ctrlCard
+        ctrlCard.addView(label(t("🎮 CONTROLLER — তোমার ফোনে", "🎮 CONTROLLER — your phone"), 17f, true))
+        ctrlCard.addView(
+            buttonRow(
+                rowButton(t("▶ Connect", "▶ Connect")) { connectController() },
+                rowButton(t("⏹ Disconnect", "⏹ Disconnect")) { disconnectController() }
+            )
+        )
+
+        screenFrame = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            layoutParams = LinearLayout.LayoutParams(-1, dp(460))
+        }
+        screenView = ImageView(this).apply {
+            setBackgroundColor(Color.BLACK)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            layoutParams = FrameLayout.LayoutParams(-1, -1)
+        }
+        cameraView = ImageView(this).apply {
+            setBackgroundColor(Color.BLACK)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            layoutParams = FrameLayout.LayoutParams(-1, -1)
+            visibility = View.GONE
+        }
+        exitFsButton = Button(this).apply {
+            text = "✕"
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(dp(52), dp(52), Gravity.TOP or Gravity.END)
+            setOnClickListener { setFullscreen(false) }
+        }
+        screenFrame.addView(screenView)
+        screenFrame.addView(cameraView)
+        screenFrame.addView(exitFsButton)
+        screenFrameIndex = ctrlCard.childCount
+        ctrlCard.addView(screenFrame)
+        attachTouchControl()
+
+        // Toolbar rows
+        ctrlCard.addView(buttonRow(
+            rowButton("◀ Back") { sendGlobal("back") },
+            rowButton("● Home") { sendGlobal("home") },
+            rowButton("■ Recents") { sendGlobal("recents") },
+            rowButton("🔔 Notify") { sendGlobal("notifications") }
+        ))
+        ctrlCard.addView(buttonRow(
+            rowButton("⚙ Quick") { sendGlobal("quick_settings") },
+            rowButton("🔒 Lock") { sendGlobal("lock") },
+            rowButton("⏻ Power") { sendGlobal("power") },
+            rowButton("⛶ Full") { setFullscreen(true) }
+        ))
+        ctrlCard.addView(buttonRow(
+            rowButton("🔉 Vol-") { sendControlAction("volume", JSONObject().put("dir", -1)) },
+            rowButton("🔊 Vol+") { sendControlAction("volume", JSONObject().put("dir", 1)) },
+            rowButton(t("☀ Wake", "☀ Wake")) { sendControlAction("wake", JSONObject()) },
+            rowButton("🔦 Torch") {
+                torchOn = !torchOn
+                sendControlAction("torch", JSONObject().put("on", torchOn))
+            }
+        ))
+        ctrlCard.addView(buttonRow(
+            rowButton(t("📷 Front cam", "📷 Front cam")) { setCameraMode("front") },
+            rowButton(t("📷 Back cam", "📷 Back cam")) { setCameraMode("back") },
+            rowButton(t("📷 Cam off", "📷 Cam off")) { setCameraMode("off") },
+            rowButton(t("🖥 Screen", "🖥 Screen")) { showCameraView(false) }
+        ))
+        ctrlCard.addView(buttonRow(
+            rowButton(t("📸 Screenshot", "📸 Screenshot")) { saveScreenshot() },
+            rowButton(t("↻ Rotate", "↻ Rotate")) { screenView.rotation = (screenView.rotation + 90f) % 360f },
+            rowButton(t("⤢ Fit/Stretch", "⤢ Fit/Stretch")) {
+                screenView.scaleType =
+                    if (screenView.scaleType == ImageView.ScaleType.FIT_CENTER)
+                        ImageView.ScaleType.FIT_XY else ImageView.ScaleType.FIT_CENTER
+            },
+            rowButton(t("📱 Apps", "📱 Apps")) {
+                sendControlAction("apps", JSONObject())
+                setStatus(t("Host থেকে অ্যাপের তালিকা আসছে…", "Loading app list from host…"))
+            }
+        ))
+        ctrlCard.addView(buttonRow(
+            rowButton(t("🐢 Low", "🐢 Low")) { sendQualityPreset(4, 40, 480) },
+            rowButton(t("⚖ Balanced", "⚖ Balanced")) { sendQualityPreset(8, 55, 720) },
+            rowButton(t("🚀 High", "🚀 High")) { sendQualityPreset(12, 70, 960) },
+            rowButton(t("🔥 Ultra", "🔥 Ultra")) { sendQualityPreset(16, 85, 1080) }
+        ))
+        ctrlCard.addView(buttonRow(
+            rowButton(t("📋 Clipboard পাঠাও", "📋 Send clipboard")) { showClipboardDialog() },
+            rowButton(t("📁 ফাইল পাঠাও", "📁 Send file")) { pickFile(REQUEST_FILE_CONTROLLER) },
+            rowButton(t("ℹ Device info", "ℹ Device info")) { sendControlAction("info", JSONObject()) }
+        ))
+
+        // Chat
+        chatField = field(t("মেসেজ লেখো (Host/Controller দুই দিকেই যাবে)", "Type a message (works both ways)"))
+        ctrlCard.addView(chatField)
+        ctrlCard.addView(button(t("💬 মেসেজ পাঠাও", "💬 Send message")) { sendChat() })
+
+        ctrlCard.addView(label(t("📱 Host ডিভাইস তথ্য", "📱 Host device info"), 15f, true))
+        infoView = smallLabel(t("এখনো তথ্য আসেনি। Connect করলে আসবে।", "No info yet. It arrives after connecting."))
+        ctrlCard.addView(infoView)
+        ctrlCard.addView(label(t("🔔 Host নোটিফিকেশন", "🔔 Host notifications"), 15f, true))
+        notifView = smallLabel(
+            t(
+                "নোটিফিকেশন ফরওয়ার্ড চালু থাকলে এখানে দেখা যাবে।",
+                "Notifications appear here when forwarding is enabled on the host."
+            )
+        )
+        ctrlCard.addView(notifView)
+        section(ctrlCard)
+
+        // Settings card
+        val settingsCard = card()
+        settingsCard.addView(label(t("⚙ সেটিংস", "⚙ Settings"), 17f, true))
+        val fpsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val fpsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        fpsBox.addView(smallLabel("FPS (1–20)"))
+        fpsField = field("8", InputType.TYPE_CLASS_NUMBER)
+        fpsBox.addView(fpsField)
+        val qualityBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        qualityBox.addView(smallLabel(t("JPEG quality (20–90)", "JPEG quality (20–90)")))
+        qualityField = field("55", InputType.TYPE_CLASS_NUMBER)
+        qualityBox.addView(qualityField)
+        val reconnectBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        reconnectBox.addView(smallLabel(t("Reconnect (sec)", "Reconnect (sec)")))
+        reconnectField = field("4", InputType.TYPE_CLASS_NUMBER)
+        reconnectBox.addView(reconnectField)
+        fpsRow.addView(fpsBox, LinearLayout.LayoutParams(0, -2, 1f))
+        fpsRow.addView(qualityBox, LinearLayout.LayoutParams(0, -2, 1f))
+        fpsRow.addView(reconnectBox, LinearLayout.LayoutParams(0, -2, 1f))
+        settingsCard.addView(fpsRow)
+
+        resolutionButton = button("") { cycleResolution() }
+        settingsCard.addView(resolutionButton)
+        accentButton = button("") { cycleAccent() }
+        settingsCard.addView(accentButton)
+        settingsCard.addView(button(
+            if (lang() == "en") "🌐 ভাষা: English → বাংলা" else "🌐 Language: বাংলা → English"
+        ) {
+            saveSettings()
+            prefs().edit().putString("lang", if (lang() == "en") "bn" else "en").apply()
+            recreateUi()
+        })
+
+        val p = prefs()
+        keepAwakeSwitch = switchRow(
+            t("Host keep-awake (wake lock)", "Host keep-awake (wake lock)"),
+            p.getBoolean("keep_awake", true)
+        ) { prefs().edit().putBoolean("keep_awake", it).apply() }
+        settingsCard.addView(keepAwakeSwitch)
+        autoMinimizeSwitch = switchRow(
+            t("Host Start-এর পর অ্যাপ minimize (Home-এ যাবে)", "Auto-minimize host app after Start (goes to Home)"),
+            p.getBoolean("auto_minimize", true)
+        ) { prefs().edit().putBoolean("auto_minimize", it).apply() }
+        settingsCard.addView(autoMinimizeSwitch)
+        confirmControlSwitch = switchRow(
+            t("কন্ট্রোলের আগে একবার confirm (Controller)", "Confirm once before control (Controller)"),
+            p.getBoolean("confirm_control", false)
+        ) { prefs().edit().putBoolean("confirm_control", it).apply() }
+        settingsCard.addView(confirmControlSwitch)
+        forwardNotifSwitch = switchRow(
+            t("🔔 নোটিফিকেশন Controller-এ পাঠাও (ডিফল্ট OFF)", "🔔 Forward notifications to controller (default OFF)"),
+            p.getBoolean("forward_notifications", false)
+        ) { prefs().edit().putBoolean("forward_notifications", it).apply() }
+        settingsCard.addView(forwardNotifSwitch)
+        settingsCard.addView(button(t("💾 সেটিংস সেভ করো", "💾 Save settings"), true) {
+            saveSettings()
+            setStatus(t("সেটিংস সেভ হয়েছে।", "Settings saved."))
+        })
+        section(settingsCard)
+
+        // History / log card
+        val logCard = card()
+        logCard.addView(label(t("🕘 হিস্টরি ও লগ", "🕘 History & Log"), 17f, true))
+        logCard.addView(buttonRow(
+            rowButton(t("📜 লগ দেখো", "📜 View log")) { showLog() },
+            rowButton(t("🗑 লগ মুছো", "🗑 Clear log")) {
+                prefs().edit().remove("log").apply()
+                setStatus(t("লগ মোছা হয়েছে।", "Log cleared."))
+            }
+        ))
+        logCard.addView(
+            smallLabel(
+                t(
+                    "নিরাপত্তা: আইকন/notification লুকানো হয় না, Android-এর স্ক্রিন-ক্যাপচার ও ক্যামেরা ইন্ডিকেটর সবসময় দেখা যাবে। যার ফোন, তার সম্মতিতেই Host চালু করো।",
+                    "Safety: icon/notification are never hidden; Android screen-capture and camera indicators always show. Only start Host with the phone owner's consent."
+                )
+            )
+        )
+        section(logCard)
+
+        setContentView(ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor("#0D0E26"))
+            addView(root)
+        })
+        updateResolutionButton()
+        updateAccentButton()
+    }
+
+    private fun recreateUi() {
+        buildUi()
+        loadSettings()
+        HostService.statusListener = { text -> runOnUiThread { setStatus(text) } }
+    }
+
+    private fun setStatus(text: String) {
+        if (::statusView.isInitialized) statusView.text = text
+    }
+
+    private fun updateStats() {
+        if (!::statsView.isInitialized) return
+        val fpsNow = framesThisSecond
+        val kbNow = bytesThisSecond / 1024
+        framesThisSecond = 0
+        bytesThisSecond = 0
+        val sessionSec =
+            if (sessionStartMs > 0 && controllerWanted)
+                (System.currentTimeMillis() - sessionStartMs) / 1000L else 0L
+        val timer = String.format(Locale.US, "%02d:%02d:%02d",
+            sessionSec / 3600, (sessionSec % 3600) / 60, sessionSec % 60)
+        statsView.text =
+            "Host: ${if (hostPresent) "online" else "offline"} • FPS: $fpsNow • ${kbNow} KB/s • " +
+                "Latency: ${if (latencyMs >= 0) "$latencyMs ms" else "—"} • Session: $timer • Camera: $cameraMode"
+    }
+
+    // ------------------------------------------------------------------
+    // Settings, profiles, log
+    // ------------------------------------------------------------------
+
+    private fun prefs() = getSharedPreferences("settings", Context.MODE_PRIVATE)
+
+    private fun loadSettings() {
+        val p = prefs()
+        serverField.setText(p.getString("server", "wss://"))
+        codeField.setText(p.getString("code", ""))
+        passwordField.setText(p.getString("password", ""))
+        fpsField.setText(p.getInt("fps", 8).toString())
+        qualityField.setText(p.getInt("quality", 55).toString())
+        reconnectField.setText(p.getInt("reconnect_sec", 4).toString())
+    }
+
+    private fun saveSettings() {
+        prefs().edit()
+            .putString("server", serverField.text.toString().trim())
+            .putString("code", codeField.text.toString().trim())
+            .putString("password", passwordField.text.toString())
+            .putInt("fps", (fpsField.text.toString().toIntOrNull() ?: 8).coerceIn(1, 20))
+            .putInt("quality", (qualityField.text.toString().toIntOrNull() ?: 55).coerceIn(20, 90))
+            .putInt("reconnect_sec", (reconnectField.text.toString().toIntOrNull() ?: 4).coerceIn(2, 30))
+            .apply()
+    }
+
+    private fun validateInputs(): Boolean {
+        val server = serverField.text.toString().trim()
+        val code = codeField.text.toString().trim()
+        val password = passwordField.text.toString()
+        when {
+            !server.startsWith("wss://") && !server.startsWith("ws://") -> {
+                setStatus(t("Server URL wss:// দিয়ে শুরু হতে হবে।", "Server URL must start with wss://"))
+                return false
+            }
+            code.length < 6 -> {
+                setStatus(t("Pairing code কমপক্ষে ৬ অক্ষরের দাও।", "Pairing code must be at least 6 characters."))
+                return false
+            }
+            password.length < 8 -> {
+                setStatus(t("Password কমপক্ষে ৮ অক্ষরের দাও।", "Password must be at least 8 characters."))
+                return false
+            }
+        }
+        saveSettings()
+        return true
+    }
+
+    private fun resolution(): Int = prefs().getInt("max_width", 720)
+
+    private fun updateResolutionButton() {
+        if (::resolutionButton.isInitialized) {
+            resolutionButton.text =
+                t("🖼 Resolution: ${resolution()}px (বদলাতে চাপো)", "🖼 Resolution: ${resolution()}px (tap to change)")
+        }
+    }
+
+    private fun cycleResolution() {
+        val options = listOf(480, 720, 960, 1080)
+        val next = options[(options.indexOf(resolution()) + 1) % options.size]
+        prefs().edit().putInt("max_width", next).apply()
+        updateResolutionButton()
+    }
+
+    private fun updateAccentButton() {
+        if (::accentButton.isInitialized) {
+            accentButton.text = t("🎨 Accent color বদলাও", "🎨 Change accent color")
+        }
+    }
+
+    private fun cycleAccent() {
+        val colors = listOf("#00E5A0", "#00C2FF", "#B388FF", "#FFC400", "#FF6E9A")
+        val current = accentColor()
+        val idx = colors.indexOfFirst { Color.parseColor(it) == current }
+        val next = colors[(idx + 1) % colors.size]
+        saveSettings()
+        prefs().edit().putInt("accent", Color.parseColor(next)).apply()
+        recreateUi()
+    }
+
+    private fun profilesJson(): JSONObject =
+        try { JSONObject(prefs().getString("profiles", "{}") ?: "{}") } catch (e: Exception) { JSONObject() }
+
+    private fun saveProfile() {
+        val name = profileNameField.text.toString().trim()
+        if (name.isEmpty()) {
+            setStatus(t("আগে ডিভাইসের নাম দাও।", "Enter a device name first."))
+            return
+        }
+        if (!validateInputs()) return
+        val profiles = profilesJson()
+        profiles.put(name, JSONObject()
+            .put("server", serverField.text.toString().trim())
+            .put("code", codeField.text.toString().trim())
+            .put("password", passwordField.text.toString()))
+        prefs().edit().putString("profiles", profiles.toString()).apply()
+        addLog("Saved device profile: $name")
+        setStatus(t("ডিভাইস সেভ হয়েছে: $name", "Device saved: $name"))
+    }
+
+    private fun showProfiles() {
+        val profiles = profilesJson()
+        val names = mutableListOf<String>()
+        val keys = profiles.keys()
+        while (keys.hasNext()) names.add(keys.next())
+        if (names.isEmpty()) {
+            setStatus(t("কোনো সেভ করা ডিভাইস নেই।", "No saved devices."))
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle(t("সেভ করা ডিভাইস", "Saved devices"))
+            .setItems(names.toTypedArray()) { _, which ->
+                val name = names[which]
+                val profile = profiles.optJSONObject(name) ?: return@setItems
+                serverField.setText(profile.optString("server"))
+                codeField.setText(profile.optString("code"))
+                passwordField.setText(profile.optString("password"))
+                profileNameField.setText(name)
+                saveSettings()
+                setStatus(t("ডিভাইস লোড হয়েছে: $name", "Device loaded: $name"))
+            }
+            .setNeutralButton(t("মুছো…", "Delete…")) { _, _ -> showDeleteProfile(names) }
+            .setNegativeButton(t("বন্ধ", "Close"), null)
+            .show()
+    }
+
+    private fun showDeleteProfile(names: List<String>) {
+        AlertDialog.Builder(this)
+            .setTitle(t("কোন ডিভাইস মুছবে?", "Delete which device?"))
+            .setItems(names.toTypedArray()) { _, which ->
+                val profiles = profilesJson()
+                profiles.remove(names[which])
+                prefs().edit().putString("profiles", profiles.toString()).apply()
+                setStatus(t("মোছা হয়েছে: ${names[which]}", "Deleted: ${names[which]}"))
+            }
+            .setNegativeButton(t("বন্ধ", "Close"), null)
+            .show()
+    }
+
+    private fun addLog(entry: String) {
+        try {
+            val time = SimpleDateFormat("MM-dd HH:mm", Locale.US).format(Date())
+            val array = try {
+                JSONArray(prefs().getString("log", "[]") ?: "[]")
+            } catch (e: Exception) { JSONArray() }
+            array.put("[$time] $entry")
+            while (array.length() > 100) array.remove(0)
+            prefs().edit().putString("log", array.toString()).apply()
+        } catch (e: Exception) { /* ignore */ }
+    }
+
+    private fun showLog() {
+        val array = try {
+            JSONArray(prefs().getString("log", "[]") ?: "[]")
+        } catch (e: Exception) { JSONArray() }
+        val lines = mutableListOf<String>()
+        for (i in array.length() - 1 downTo 0) lines.add(array.optString(i))
+        AlertDialog.Builder(this)
+            .setTitle(t("হিস্টরি ও লগ", "History & Log"))
+            .setMessage(if (lines.isEmpty()) t("লগ খালি।", "Log is empty.") else lines.joinToString("\n"))
+            .setPositiveButton("OK", null)
+            .show()
+    }
+
+    // ------------------------------------------------------------------
+    // Host
+    // ------------------------------------------------------------------
+
+    private fun startHost() {
+        if (!validateInputs()) return
+        requestNotificationPermission()
+        val manager = getSystemService(MediaProjectionManager::class.java)
+        @Suppress("DEPRECATION")
+        startActivityForResult(manager.createScreenCaptureIntent(), REQUEST_CAPTURE)
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        when (requestCode) {
+            REQUEST_CAPTURE -> {
+                if (resultCode != RESULT_OK || data == null) {
+                    setStatus(t("Screen-capture consent দেওয়া হয়নি, Host চালু হয়নি।",
+                        "Screen-capture consent not granted; host not started."))
+                    return
+                }
+                HostService.start(
+                    context = this,
+                    resultCode = resultCode,
+                    data = data,
+                    serverUrl = serverField.text.toString().trim(),
+                    code = codeField.text.toString().trim(),
+                    password = passwordField.text.toString(),
+                    fps = fpsField.text.toString().toIntOrNull() ?: 8,
+                    quality = qualityField.text.toString().toIntOrNull() ?: 55,
+                    maxWidth = resolution(),
+                    reconnectSec = reconnectField.text.toString().toIntOrNull() ?: 4,
+                    keepAwake = prefs().getBoolean("keep_awake", true)
+                )
+                addLog("Host started")
+                setStatus(t(
+                    "Host চালু হচ্ছে… notification-এ Stop থাকবে।",
+                    "Host starting… Stop is in the notification."
+                ))
+                if (prefs().getBoolean("auto_minimize", true)) {
+                    // App UI goes to Home; session stays visible in notification.
+                    mainHandler.postDelayed({
+                        val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+                        home.flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                        try { startActivity(home) } catch (e: Exception) { moveTaskToBack(true) }
+                    }, 800L)
+                }
+            }
+            REQUEST_FILE_CONTROLLER, REQUEST_FILE_HOST -> {
+                if (resultCode != RESULT_OK || data?.data == null) return
+                handlePickedFile(data.data!!, requestCode == REQUEST_FILE_HOST)
+            }
+        }
+    }
+
+    private fun requestNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 7)
+        }
+    }
+
+    private fun requestCameraPermission() {
+        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            setStatus(t("Camera permission ইতিমধ্যে দেওয়া আছে।", "Camera permission already granted."))
+            return
+        }
+        requestPermissions(arrayOf(Manifest.permission.CAMERA), 8)
+        setStatus(t(
+            "Camera permission দিলে Controller থেকে front/back ক্যামেরা দেখা যাবে। চলার সময় Android ক্যামেরা ইন্ডিকেটর দেখাবে।",
+            "Grant camera permission to allow front/back camera view from controller. Android shows its camera indicator while streaming."
+        ))
+    }
+
+    private fun openNotificationAccess() {
+        try {
+            startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+            setStatus(t(
+                "তালিকা থেকে CTH Remote Support Notifications ON করো, তারপর সেটিংসে ফরওয়ার্ড ON করো।",
+                "Enable CTH Remote Support Notifications, then turn forwarding ON in Settings."
+            ))
+        } catch (e: Exception) {
+            setStatus(t("Notification access স্ক্রিন খোলা যায়নি।", "Could not open notification access settings."))
+        }
+    }
+
+    private fun requestBatteryUnrestricted() {
+        val power = getSystemService(PowerManager::class.java)
+        if (power.isIgnoringBatteryOptimizations(packageName)) {
+            setStatus(t("Battery already Unrestricted আছে।", "Battery already Unrestricted."))
+            return
+        }
+        try {
+            startActivity(
+                Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:$packageName"))
+            )
+        } catch (e: Exception) { openAppSettings() }
+    }
+
+    private fun openAutostartSettings() {
+        val miuiIntent = Intent().apply {
+            component = ComponentName(
+                "com.miui.securitycenter",
+                "com.miui.permcenter.autostart.AutoStartManagementActivity"
+            )
+        }
+        try {
+            startActivity(miuiIntent)
+            setStatus(t("তালিকা থেকে CTH Remote Support-এর Autostart ON করো।",
+                "Turn ON Autostart for CTH Remote Support."))
+        } catch (e: Exception) {
+            openAppSettings()
+        }
+    }
+
+    private fun openAppSettings() {
+        startActivity(
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+        )
+    }
+
+    private fun showHostFileOfferDialog(name: String, size: Long) {
+        AlertDialog.Builder(this)
+            .setTitle(t("ফাইল আসছে", "Incoming file"))
+            .setMessage("$name (${size / 1024} KB)\n" +
+                t("Accept করলে Downloads-এ সেভ হবে।", "Accept to save to Downloads."))
+            .setPositiveButton(t("Accept", "Accept")) { _, _ -> HostService.instance?.acceptIncomingFile() }
+            .setNegativeButton(t("Reject", "Reject")) { _, _ -> HostService.instance?.rejectIncomingFile() }
+            .show()
+    }
+
+    // ------------------------------------------------------------------
+    // Controller
+    // ------------------------------------------------------------------
+
+    private fun connectController() {
+        if (!validateInputs()) return
+        controllerWanted = true
+        controllerAttempt = 0
+        controlConfirmed = false
+        sessionStartMs = System.currentTimeMillis()
+        addLog("Controller connecting")
+        openControllerSocket()
+    }
+
+    private fun disconnectController() {
+        controllerWanted = false
+        controllerGeneration++
+        hostPresent = false
+        try { controllerSocket?.close(1000, "controller disconnected") } catch (e: Exception) { /* ignore */ }
+        controllerSocket = null
+        setStatus(t("Controller disconnected.", "Controller disconnected."))
+        addLog("Controller disconnected")
+    }
+
+    private fun openControllerSocket() {
+        if (!controllerWanted) return
+        val myGeneration = ++controllerGeneration
+        val request = try {
+            Request.Builder().url(serverField.text.toString().trim()).build()
+        } catch (e: Exception) {
+            setStatus(t("Invalid server URL.", "Invalid server URL."))
+            return
+        }
+        setStatus(t("Controller connecting…", "Controller connecting…"))
+        controllerSocket = client.newWebSocket(request, object : WebSocketListener() {
+            override fun onOpen(ws: WebSocket, response: Response) {
+                if (myGeneration != controllerGeneration) return
+                controllerAttempt = 0
+                ws.send(
+                    JSONObject().put("type", "auth").put("role", "controller")
+                        .put("code", codeField.text.toString().trim())
+                        .put("password", passwordField.text.toString()).toString()
+                )
+            }
+
+            override fun onMessage(ws: WebSocket, bytes: ByteString) {
+                if (myGeneration != controllerGeneration) return
+                val data = bytes.toByteArray()
+                if (data.isEmpty()) return
+                // First byte: 1 = screen frame, 2 = camera frame.
+                val kind = data[0]
+                val jpeg = if (kind == HostService.FRAME_SCREEN || kind == HostService.FRAME_CAMERA)
+                    data.copyOfRange(1, data.size) else data
+                val bitmap = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) ?: return
+                framesThisSecond++
+                bytesThisSecond += data.size
+                runOnUiThread {
+                    if (kind == HostService.FRAME_CAMERA) {
+                        cameraView.setImageBitmap(bitmap)
+                        showCameraView(true)
+                    } else {
+                        lastBitmap = bitmap
+                        screenView.setImageBitmap(bitmap)
+                    }
+                }
+            }
+
+            override fun onMessage(ws: WebSocket, text: String) {
+                if (myGeneration != controllerGeneration) return
+                val json = try { JSONObject(text) } catch (e: Exception) { return }
+                runOnUiThread { handleControllerMessage(json) }
+            }
+
+            override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+                if (myGeneration != controllerGeneration) return
+                hostPresent = false
+                scheduleControllerReconnect()
+            }
+
+            override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+                if (myGeneration != controllerGeneration) return
+                hostPresent = false
+                scheduleControllerReconnect()
+            }
+        })
+    }
+
+    private fun scheduleControllerReconnect() {
+        if (!controllerWanted) return
+        controllerAttempt++
+        val base = (reconnectField.text.toString().toIntOrNull() ?: 4).coerceIn(2, 30)
+        val delaySec = min(60L, base.toLong() shl min(controllerAttempt - 1, 4))
+        runOnUiThread {
+            setStatus(t(
+                "Connection lost. ${delaySec}s পরে auto-reconnect হবে… (attempt $controllerAttempt)",
+                "Connection lost. Auto-reconnect in ${delaySec}s… (attempt $controllerAttempt)"
+            ))
+        }
+        mainHandler.postDelayed({ if (controllerWanted) openControllerSocket() }, delaySec * 1000L)
+    }
+
+    private fun handleControllerMessage(json: JSONObject) {
+        when (json.optString("type")) {
+            "auth_ok" -> setStatus(t("Controller connected. Host-এর স্ক্রিন আসার অপেক্ষা…",
+                "Controller connected. Waiting for host screen…"))
+            "peer" -> {
+                hostPresent = json.optBoolean("present", false)
+                setStatus(
+                    if (hostPresent) t("Host online. Live screen আসছে।", "Host online. Live screen incoming.")
+                    else t("Host offline. Auto-reconnect চলবে।", "Host offline. Auto-reconnect is on.")
+                )
+                addLog(if (hostPresent) "Host online" else "Host offline")
+            }
+            "error" -> setStatus("Server: " + json.optString("message", "error"))
+            "pong" -> latencyMs = System.currentTimeMillis() - json.optLong("t")
+            "info" -> showDeviceInfo(json)
+            "app_list" -> showAppList(json.optJSONArray("apps"))
+            "chat" -> {
+                val msg = json.optString("text")
+                addLog("Chat from host: $msg")
+                Toast.makeText(this, "Host: $msg", Toast.LENGTH_LONG).show()
+                setStatus("💬 Host: $msg")
+            }
+            "notification" -> showHostNotification(json)
+            "ack" -> {
+                when (json.optString("what")) {
+                    "camera" -> {
+                        val error = json.optString("error")
+                        if (error.isNotEmpty()) {
+                            cameraMode = "off"
+                            showCameraView(false)
+                            setStatus(t("ক্যামেরা: $error", "Camera: $error"))
+                        } else if (!json.optBoolean("on", false)) {
+                            cameraMode = "off"
+                            showCameraView(false)
+                        }
+                    }
+                    "torch" -> torchOn = json.optBoolean("on", torchOn)
+                    "settings" -> setStatus(
+                        "Quality: FPS ${json.optInt("fps")}, Q ${json.optInt("quality")}, ${json.optInt("maxWidth")}px"
+                    )
+                }
+            }
+            "file_offer" -> showControllerFileOffer(json)
+            "file_accept" -> sendOutgoingFileChunks(json.optString("id"))
+            "file_reject" -> {
+                if (json.optString("id") == outgoingFileId) {
+                    outgoingBytes = null; outgoingFileId = null
+                    setStatus(t("Host ফাইল reject করেছে।", "Host rejected the file."))
+                }
+            }
+            "file_chunk" -> onControllerFileChunk(json)
+        }
+    }
+
+    private fun showDeviceInfo(json: JSONObject) {
+        val battery = json.optInt("battery", -1)
+        infoView.text =
+            "${json.optString("manufacturer")} ${json.optString("model")} • Android ${json.optString("android")} (SDK ${json.optInt("sdk")})\n" +
+                "🔋 ${if (battery >= 0) "$battery%" else "—"}${if (json.optBoolean("charging")) " ⚡" else ""} • " +
+                "🌐 ${json.optString("network")} • 🖥 ${json.optString("screen")}\n" +
+                "💾 Free: ${String.format(Locale.US, "%.1f", json.optDouble("freeGb", -1.0))} GB • " +
+                "⏱ Uptime: ${json.optLong("uptimeMin")} min • " +
+                "Accessibility: ${if (json.optBoolean("accessibility")) "ON" else "OFF"}"
+    }
+
+    private fun showHostNotification(json: JSONObject) {
+        val time = SimpleDateFormat("HH:mm", Locale.US).format(Date(json.optLong("time")))
+        val line = "[$time] ${json.optString("app")}: ${json.optString("title")} — ${json.optString("text")}"
+        val current = notifView.text.toString()
+        val lines = (listOf(line) + current.lines().filter { it.startsWith("[") }).take(20)
+        notifView.text = lines.joinToString("\n")
+    }
+
+    private fun showAppList(apps: JSONArray?) {
+        if (apps == null || apps.length() == 0) {
+            setStatus(t("Host থেকে কোনো অ্যাপ পাওয়া যায়নি।", "No apps received from host."))
+            return
+        }
+        val labels = mutableListOf<String>()
+        val packages = mutableListOf<String>()
+        for (i in 0 until apps.length()) {
+            val app = apps.optJSONObject(i) ?: continue
+            labels.add(app.optString("label"))
+            packages.add(app.optString("package"))
+        }
+        AlertDialog.Builder(this)
+            .setTitle(t("Host-এ অ্যাপ খোলো", "Open app on host"))
+            .setItems(labels.toTypedArray()) { _, which ->
+                sendControlAction("open_app", JSONObject().put("package", packages[which]))
+                setStatus(t("খুলছে: ${labels[which]}", "Opening: ${labels[which]}"))
+            }
+            .setNegativeButton(t("বন্ধ", "Close"), null)
+            .show()
+    }
+
+    // ------------------------------------------------------------------
+    // Fullscreen / camera view / screenshot
+    // ------------------------------------------------------------------
+
+    private fun setFullscreen(on: Boolean) {
+        if (on == fullscreen) return
+        fullscreen = on
+        exitFsButton.visibility = if (on) View.VISIBLE else View.GONE
+        if (on) {
+            // True fullscreen: move the screen frame to the window root,
+            // immersive system bars hidden, exit button overlays.
+            (screenFrame.parent as? android.view.ViewGroup)?.removeView(screenFrame)
+            screenFrame.layoutParams = FrameLayout.LayoutParams(-1, -1)
+            setContentView(screenFrame)
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility =
+                View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+            window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
+            window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+            (screenFrame.parent as? android.view.ViewGroup)?.removeView(screenFrame)
+            screenFrame.layoutParams = LinearLayout.LayoutParams(-1, dp(460))
+            val card = controllerCard
+            if (card != null && screenFrameIndex >= 0) {
+                card.addView(screenFrame, min(screenFrameIndex, card.childCount))
+            }
+            // Rebuild dashboard around the restored frame (socket stays alive).
+            recreateUi()
+        }
+    }
+
+    private fun showCameraView(show: Boolean) {
+        cameraView.visibility = if (show) View.VISIBLE else View.GONE
+        screenView.visibility = if (show) View.GONE else View.VISIBLE
+    }
+
+    private fun setCameraMode(mode: String) {
+        cameraMode = mode
+        if (mode == "off") showCameraView(false)
+        sendControlAction("camera", JSONObject().put("mode", mode))
+        setStatus(
+            when (mode) {
+                "front" -> t("Front camera চালু হচ্ছে… Host-এ camera permission লাগবে, Android ইন্ডিকেটর দেখাবে।",
+                    "Starting front camera… host needs camera permission; Android indicator will show.")
+                "back" -> t("Back camera চালু হচ্ছে… Host-এ camera permission লাগবে, Android ইন্ডিকেটর দেখাবে।",
+                    "Starting back camera… host needs camera permission; Android indicator will show.")
+                else -> t("ক্যামেরা বন্ধ করা হচ্ছে।", "Stopping camera.")
+            }
+        )
+    }
+
+    private fun saveScreenshot() {
+        val bitmap = lastBitmap
+        if (bitmap == null) {
+            setStatus(t("আগে স্ক্রিন আসতে দাও।", "Wait for the screen first."))
+            return
+        }
+        val name = "cth-remote-${System.currentTimeMillis()}.jpg"
+        val out = ByteArrayOutputStream()
+        bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
+        val saved = saveBytesToDownloads(name, out.toByteArray(), "image/jpeg")
+        setStatus(
+            if (saved) t("Screenshot সেভ হয়েছে Downloads-এ: $name", "Screenshot saved to Downloads: $name")
+            else t("Screenshot সেভ হয়নি।", "Screenshot save failed.")
+        )
+    }
+
+    private fun saveBytesToDownloads(name: String, bytes: ByteArray, mime: String): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, name)
+                    put(MediaStore.Downloads.MIME_TYPE, mime)
+                }
+                val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: return false
+                contentResolver.openOutputStream(uri)?.use { it.write(bytes) } ?: return false
+                true
+            } else {
+                val dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir
+                File(dir, name).writeBytes(bytes)
+                true
+            }
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Chat / clipboard / quality / file transfer
+    // ------------------------------------------------------------------
+
+    private fun sendChat() {
+        val text = chatField.text.toString().trim()
+        if (text.isEmpty()) return
+        chatField.setText("")
+        if (HostService.isRunning && HostService.instance != null) {
+            HostService.instance?.sendChatToController(text)
+            addLog("Chat to controller: $text")
+            setStatus(t("মেসেজ পাঠানো হয়েছে Controller-এ।", "Message sent to controller."))
+        } else {
+            sendRaw(JSONObject().put("type", "chat").put("text", text.take(500)))
+            addLog("Chat to host: $text")
+        }
+    }
+
+    private fun showClipboardDialog() {
+        val input = field(t("Host-এর clipboard-এ পাঠানোর টেক্সট", "Text for host clipboard"))
+        AlertDialog.Builder(this)
+            .setTitle(t("📋 Clipboard পাঠাও", "📋 Send clipboard"))
+            .setView(input)
+            .setPositiveButton(t("পাঠাও", "Send")) { _, _ ->
+                val text = input.text.toString()
+                if (text.isNotEmpty()) {
+                    sendControlAction("clipboard", JSONObject().put("text", text.take(4000)))
+                    setStatus(t("Clipboard টেক্সট পাঠানো হয়েছে।", "Clipboard text sent."))
+                }
+            }
+            .setNegativeButton(t("বন্ধ", "Close"), null)
+            .show()
+    }
+
+    private fun sendQualityPreset(fps: Int, quality: Int, maxWidth: Int) {
+        fpsField.setText(fps.toString())
+        qualityField.setText(quality.toString())
+        prefs().edit().putInt("max_width", maxWidth).apply()
+        updateResolutionButton()
+        saveSettings()
+        sendControlAction(
+            "settings",
+            JSONObject().put("fps", fps).put("quality", quality).put("maxWidth", maxWidth)
+        )
+    }
+
+    private fun pickFile(requestCode: Int) {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+        }
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, requestCode)
+        } catch (e: Exception) {
+            setStatus(t("ফাইল পিকার খোলা যায়নি।", "Could not open file picker."))
+        }
+    }
+
+    private fun handlePickedFile(uri: Uri, fromHost: Boolean) {
+        Thread {
+            try {
+                var name = "file.bin"
+                contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                        if (idx >= 0) name = cursor.getString(idx) ?: name
+                    }
+                }
+                val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    ?: throw Exception("cannot read file")
+                runOnUiThread {
+                    if (bytes.size > HostService.MAX_FILE_BYTES) {
+                        setStatus(t(
+                            "ফাইল বড় (সর্বোচ্চ ${HostService.MAX_FILE_BYTES / 1024} KB)।",
+                            "File too large (max ${HostService.MAX_FILE_BYTES / 1024} KB)."
+                        ))
+                        return@runOnUiThread
+                    }
+                    if (fromHost) {
+                        val host = HostService.instance
+                        if (host == null || !HostService.isRunning) {
+                            setStatus(t("আগে Host চালু করো।", "Start Host first."))
+                        } else {
+                            host.offerFileToController(name, bytes)
+                        }
+                    } else {
+                        outgoingFileId = "c" + System.currentTimeMillis()
+                        outgoingBytes = bytes
+                        outgoingName = name
+                        sendRaw(
+                            JSONObject().put("type", "file_offer").put("id", outgoingFileId)
+                                .put("name", name).put("size", bytes.size)
+                        )
+                        setStatus(t(
+                            "Host-এর Accept-এর অপেক্ষা: $name",
+                            "Waiting for host to accept: $name"
+                        ))
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread { setStatus(t("ফাইল পড়া যায়নি।", "Could not read file.")) }
+            }
+        }.apply { isDaemon = true; start() }
+    }
+
+    private fun showControllerFileOffer(json: JSONObject) {
+        val id = json.optString("id")
+        val name = json.optString("name").substringAfterLast('/').take(120)
+        val size = json.optLong("size", 0L)
+        if (id.isEmpty() || name.isEmpty() || size <= 0 || size > HostService.MAX_FILE_BYTES) {
+            sendRaw(JSONObject().put("type", "file_reject").put("id", id))
+            return
+        }
+        incomingFileId = id
+        incomingFileName = name
+        incomingChunks.clear()
+        incomingExpected = ((size + HostService.CHUNK_BYTES - 1) / HostService.CHUNK_BYTES).toInt()
+        AlertDialog.Builder(this)
+            .setTitle(t("ফাইল আসছে Host থেকে", "Incoming file from host"))
+            .setMessage("$name (${size / 1024} KB)\n" +
+                t("Accept করলে Downloads-এ সেভ হবে।", "Accept to save to Downloads."))
+            .setPositiveButton(t("Accept", "Accept")) { _, _ ->
+                sendRaw(JSONObject().put("type", "file_accept").put("id", id))
+                setStatus(t("ফাইল আসছে: $name", "Receiving file: $name"))
+            }
+            .setNegativeButton(t("Reject", "Reject")) { _, _ ->
+                sendRaw(JSONObject().put("type", "file_reject").put("id", id))
+                incomingFileId = null
+            }
+            .show()
+    }
+
+    private fun onControllerFileChunk(json: JSONObject) {
+        if (json.optString("id") != incomingFileId) return
+        val seq = json.optInt("seq", -1)
+        if (seq < 0 || seq >= incomingExpected) return
+        try {
+            incomingChunks[seq] = Base64.decode(json.optString("data"), Base64.NO_WRAP)
+        } catch (e: Exception) { return }
+        if (incomingChunks.size >= incomingExpected) {
+            val out = ByteArrayOutputStream()
+            for (i in 0 until incomingExpected) incomingChunks[i]?.let { out.write(it) }
+            val saved = saveBytesToDownloads(
+                incomingFileName, out.toByteArray(), "application/octet-stream"
+            )
+            setStatus(
+                if (saved) t("ফাইল সেভ হয়েছে Downloads-এ: $incomingFileName",
+                    "File saved to Downloads: $incomingFileName")
+                else t("ফাইল এসেছে কিন্তু সেভ হয়নি।", "File received but save failed.")
+            )
+            addLog("Received file: $incomingFileName")
+            incomingFileId = null
+            incomingChunks.clear()
+        }
+    }
+
+    private fun sendOutgoingFileChunks(id: String) {
+        if (id != outgoingFileId) return
+        val bytes = outgoingBytes ?: return
+        Thread {
+            var seq = 0
+            var offset = 0
+            while (offset < bytes.size) {
+                val end = min(bytes.size, offset + HostService.CHUNK_BYTES)
+                sendRaw(
+                    JSONObject().put("type", "file_chunk").put("id", id).put("seq", seq)
+                        .put("data", Base64.encodeToString(
+                            bytes.copyOfRange(offset, end), Base64.NO_WRAP))
+                )
+                seq++; offset = end
+                try { Thread.sleep(30L) } catch (e: InterruptedException) { break }
+            }
+            outgoingBytes = null; outgoingFileId = null
+            runOnUiThread {
+                setStatus(t("ফাইল পাঠানো হয়েছে: $outgoingName", "File sent: $outgoingName"))
+                addLog("Sent file: $outgoingName")
+            }
+        }.apply { isDaemon = true; start() }
+    }
+
+    // ------------------------------------------------------------------
+    // Touch control + sending
+    // ------------------------------------------------------------------
+
+    private fun attachTouchControl() {
+        var downX = 0f
+        var downY = 0f
+        var downTime = 0L
+        screenView.setOnTouchListener { view, event ->
+            val point = toNormalized(view, event.x, event.y) ?: return@setOnTouchListener true
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = point.first; downY = point.second
+                    downTime = System.currentTimeMillis()
+                }
+                MotionEvent.ACTION_UP -> {
+                    val duration = System.currentTimeMillis() - downTime
+                    val moved = kotlin.math.hypot(
+                        (point.first - downX).toDouble(),
+                        (point.second - downY).toDouble()
+                    )
+                    when {
+                        moved < 0.02 && duration >= 500 -> sendControlAction(
+                            "longpress",
+                            JSONObject().put("x", point.first.toDouble()).put("y", point.second.toDouble())
+                        )
+                        moved < 0.02 -> sendControlAction(
+                            "tap",
+                            JSONObject().put("x", point.first.toDouble()).put("y", point.second.toDouble())
+                        )
+                        else -> sendControlAction(
+                            "swipe",
+                            JSONObject()
+                                .put("x1", downX.toDouble()).put("y1", downY.toDouble())
+                                .put("x2", point.first.toDouble()).put("y2", point.second.toDouble())
+                                .put("duration", duration.coerceIn(80L, 1500L))
+                        )
+                    }
+                }
+            }
+            true
+        }
+    }
+
+    private fun toNormalized(view: View, x: Float, y: Float): Pair<Float, Float>? {
+        val bitmap = lastBitmap ?: return null
+        val viewW = view.width.toFloat()
+        val viewH = view.height.toFloat()
+        if (viewW == 0f || viewH == 0f) return null
+        if (screenView.scaleType == ImageView.ScaleType.FIT_XY) {
+            return (x / viewW).coerceIn(0f, 1f) to (y / viewH).coerceIn(0f, 1f)
+        }
+        val scale = min(viewW / bitmap.width, viewH / bitmap.height)
+        val drawnW = bitmap.width * scale
+        val drawnH = bitmap.height * scale
+        val left = (viewW - drawnW) / 2f
+        val top = (viewH - drawnH) / 2f
+        val nx = (x - left) / drawnW
+        val ny = (y - top) / drawnH
+        if (nx < 0f || nx > 1f || ny < 0f || ny > 1f) return null
+        return nx to ny
+    }
+
+    private fun sendGlobal(name: String) {
+        sendControlAction("global", JSONObject().put("name", name))
+    }
+
+    private fun sendControlAction(action: String, extra: JSONObject) {
+        if (prefs().getBoolean("confirm_control", false) && !controlConfirmed) {
+            AlertDialog.Builder(this)
+                .setTitle(t("কন্ট্রোল শুরু করবে?", "Start controlling?"))
+                .setMessage(t(
+                    "এই সেশনে Host ফোন কন্ট্রোল করা হবে।",
+                    "You will control the host phone in this session."
+                ))
+                .setPositiveButton(t("হ্যাঁ", "Yes")) { _, _ ->
+                    controlConfirmed = true
+                    doSendControl(action, extra)
+                }
+                .setNegativeButton(t("না", "No"), null)
+                .show()
+            return
+        }
+        doSendControl(action, extra)
+    }
+
+    private fun doSendControl(action: String, extra: JSONObject) {
+        val json = JSONObject().put("type", "control").put("action", action)
+        val keys = extra.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            json.put(key, extra.opt(key))
+        }
+        sendRaw(json)
+    }
+
+    private fun sendRaw(json: JSONObject) {
+        val socket = controllerSocket
+        if (socket == null) {
+            if (json.optString("type") != "ping") {
+                setStatus(t("আগে Controller Connect করো।", "Connect controller first."))
+            }
+            return
+        }
+        socket.send(json.toString())
+    }
+
+    companion object {
+        private const val REQUEST_CAPTURE = 42
+        private const val REQUEST_FILE_CONTROLLER = 43
+        private const val REQUEST_FILE_HOST = 44
+    }
+}

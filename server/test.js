@@ -1,0 +1,141 @@
+'use strict';
+/* Relay integration test: spawns server.js on a test port and exercises
+   auth, frame relay, whitelisted text types both ways, and rejections. */
+const { spawn } = require('child_process');
+const WebSocket = require('ws');
+
+const PORT = 18099;
+const URL = `ws://127.0.0.1:${PORT}`;
+let passed = 0;
+let failed = 0;
+
+function check(name, cond) {
+  if (cond) { passed += 1; console.log('ok -', name); }
+  else { failed += 1; console.log('FAIL -', name); }
+}
+
+function connect(role, code, password) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(URL);
+    const inbox = [];
+    const waiters = [];
+    ws.on('message', (data, isBinary) => {
+      const item = isBinary ? { binary: data } : JSON.parse(data.toString());
+      const idx = waiters.findIndex((w) => w.pred(item));
+      if (idx >= 0) { const [w] = waiters.splice(idx, 1); w.resolve(item); }
+      else inbox.push(item);
+    });
+    ws.on('error', reject);
+    ws.waitFor = (pred, timeoutMs = 3000) => new Promise((res, rej) => {
+      const idx = inbox.findIndex(pred);
+      if (idx >= 0) { res(inbox.splice(idx, 1)[0]); return; }
+      const timer = setTimeout(() => rej(new Error('timeout waiting for message')), timeoutMs);
+      waiters.push({ pred, resolve: (v) => { clearTimeout(timer); res(v); } });
+    });
+    ws.on('open', () => {
+      ws.send(JSON.stringify({ type: 'auth', role, code, password }));
+      resolve(ws);
+    });
+  });
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+(async () => {
+  const server = spawn(process.execPath, ['server.js'], {
+    cwd: __dirname,
+    env: { ...process.env, PORT: String(PORT) },
+    stdio: 'ignore',
+  });
+  try {
+    await sleep(600);
+    const host = await connect('host', 'TESTCODE1', 'password123');
+    const authOk = await host.waitFor((m) => m.type === 'auth_ok');
+    check('host auth_ok', authOk.role === 'host');
+
+    const ctrl = await connect('controller', 'TESTCODE1', 'password123');
+    await ctrl.waitFor((m) => m.type === 'auth_ok');
+    check('controller auth_ok', true);
+    const peerMsg = await host.waitFor((m) => m.type === 'peer' && m.present === true);
+    check('host sees controller present', peerMsg.present === true);
+
+    // Binary frame host -> controller
+    host.send(Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+    const frame = await ctrl.waitFor((m) => m.binary);
+    check('frame relayed host->controller', frame.binary.length === 4);
+
+    // Binary from controller must be blocked
+    let gotBinary = false;
+    host.once('message', (d, isBinary) => { if (isBinary) gotBinary = true; });
+    ctrl.send(Buffer.from([1, 2, 3]));
+    await sleep(300);
+    check('controller binary blocked', !gotBinary);
+
+    // Control controller -> host
+    ctrl.send(JSON.stringify({ type: 'control', action: 'tap', x: 0.5, y: 0.5 }));
+    const ctl = await host.waitFor((m) => m.type === 'control');
+    check('control relayed controller->host', ctl.action === 'tap');
+
+    // Info host -> controller
+    host.send(JSON.stringify({ type: 'info', model: 'TestPhone', battery: 80 }));
+    const info = await ctrl.waitFor((m) => m.type === 'info');
+    check('info relayed host->controller', info.model === 'TestPhone');
+
+    // Chat both ways
+    ctrl.send(JSON.stringify({ type: 'chat', text: 'hello host' }));
+    check('chat controller->host', (await host.waitFor((m) => m.type === 'chat')).text === 'hello host');
+    host.send(JSON.stringify({ type: 'chat', text: 'hello ctrl' }));
+    check('chat host->controller', (await ctrl.waitFor((m) => m.type === 'chat')).text === 'hello ctrl');
+
+    // Ping/pong
+    ctrl.send(JSON.stringify({ type: 'ping', t: 123 }));
+    check('ping controller->host', (await host.waitFor((m) => m.type === 'ping')).t === 123);
+    host.send(JSON.stringify({ type: 'pong', t: 123 }));
+    check('pong host->controller', (await ctrl.waitFor((m) => m.type === 'pong')).t === 123);
+
+    // File offer/chunk both ways
+    ctrl.send(JSON.stringify({ type: 'file_offer', id: 'f1', name: 'a.txt', size: 3 }));
+    check('file_offer controller->host', (await host.waitFor((m) => m.type === 'file_offer')).id === 'f1');
+    host.send(JSON.stringify({ type: 'file_accept', id: 'f1' }));
+    check('file_accept host->controller', (await ctrl.waitFor((m) => m.type === 'file_accept')).id === 'f1');
+    ctrl.send(JSON.stringify({ type: 'file_chunk', id: 'f1', seq: 0, data: 'YWJj' }));
+    check('file_chunk controller->host', (await host.waitFor((m) => m.type === 'file_chunk')).seq === 0);
+
+    // Notification host -> controller
+    host.send(JSON.stringify({ type: 'notification', app: 'WhatsApp', title: 'Hi', text: 'msg', time: 1 }));
+    check('notification relayed host->controller',
+      (await ctrl.waitFor((m) => m.type === 'notification')).app === 'WhatsApp');
+
+    // Non-whitelisted type blocked (host sending control, controller sending info)
+    let leaked = false;
+    ctrl.on('message', (d, isBinary) => {
+      if (!isBinary && JSON.parse(d.toString()).type === 'control') leaked = true;
+    });
+    host.send(JSON.stringify({ type: 'control', action: 'tap' }));
+    ctrl.send(JSON.stringify({ type: 'info', model: 'x' }));
+    await sleep(300);
+    check('non-whitelisted types blocked', !leaked);
+
+    // Wrong password rejected
+    const bad = await connect('controller', 'TESTCODE1', 'wrongpassword');
+    const err = await bad.waitFor((m) => m.type === 'error');
+    check('wrong password rejected', /Wrong password/.test(err.message));
+    bad.close();
+
+    // Duplicate host rejected
+    const dup = await connect('host', 'TESTCODE1', 'password123');
+    const dupErr = await dup.waitFor((m) => m.type === 'error');
+    check('duplicate host rejected', /already connected/.test(dupErr.message));
+    dup.close();
+
+    host.close();
+    ctrl.close();
+  } catch (e) {
+    failed += 1;
+    console.log('FAIL - exception:', e.message);
+  } finally {
+    server.kill();
+  }
+  console.log(`\n${passed} passed, ${failed} failed`);
+  process.exit(failed ? 1 : 0);
+})();

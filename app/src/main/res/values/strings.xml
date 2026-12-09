@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">CTH Remote Support</string>
+    <string name="accessibility_label">CTH Remote Support Control</string>
+    <string name="accessibility_description">Allows the paired controller phone to tap and swipe on this phone during a remote-support session that you started. Turn this off any time to stop remote control.</string>
+</resources>
