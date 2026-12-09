@@ -52,7 +52,7 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Host mode foreground service (v2).
+ * Host mode foreground service (v2.1).
  *
  * Consent boundaries (unchanged from v1):
  * - Screen capture only starts from the explicit Android MediaProjection
@@ -111,10 +111,13 @@ class HostService : Service() {
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
-            setStatus("Screen capture stopped by Android. Open the app and start Host again.")
-            stopEverything()
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+            // Keep relay/control/camera/notifications alive without screen
+            // capture; user can re-grant consent from the notification.
+            stopCapture()
+            setStatus("Screen consent needed. Tap notification to grant screen sharing.")
+            sendScreenConsentAck()
+            val manager = getSystemService(NotificationManager::class.java)
+            manager.notify(NOTIFICATION_ID, buildNotification(statusText))
         }
     }
 
@@ -129,6 +132,8 @@ class HostService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                getSharedPreferences("settings", Context.MODE_PRIVATE)
+                    .edit().putBoolean("host_enabled", false).apply()
                 setStatus("Host stopped.")
                 stopEverything()
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -142,42 +147,69 @@ class HostService : Service() {
         val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, 0) ?: 0
         @Suppress("DEPRECATION")
         val data: Intent? = intent?.getParcelableExtra(EXTRA_DATA)
-        if (intent == null || data == null) {
+        val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
+        // Built-in relay; any legacy saved server value is ignored/erased.
+        if (prefs.contains("server")) prefs.edit().remove("server").apply()
+        serverUrl = SERVER_URL
+        pairingCode = intent?.getStringExtra(EXTRA_CODE)
+            ?: prefs.getString("code", "").orEmpty()
+        password = intent?.getStringExtra(EXTRA_PASSWORD)
+            ?: prefs.getString("password", "").orEmpty()
+        fps = (intent?.getIntExtra(EXTRA_FPS, -1)?.takeIf { it > 0 }
+            ?: prefs.getInt("fps", 8)).coerceIn(1, 20)
+        jpegQuality = (intent?.getIntExtra(EXTRA_QUALITY, -1)?.takeIf { it > 0 }
+            ?: prefs.getInt("quality", 55)).coerceIn(20, 90)
+        maxWidth = (intent?.getIntExtra(EXTRA_MAX_WIDTH, -1)?.takeIf { it > 0 }
+            ?: prefs.getInt("max_width", 720)).coerceIn(360, 1280)
+        reconnectBaseSec = (intent?.getIntExtra(EXTRA_RECONNECT_SEC, -1)?.takeIf { it > 0 }
+            ?: prefs.getInt("reconnect_sec", 4)).coerceIn(2, 30)
+        keepAwake = intent?.getBooleanExtra(EXTRA_KEEP_AWAKE, prefs.getBoolean("keep_awake", true))
+            ?: prefs.getBoolean("keep_awake", true)
+
+        if (pairingCode.length < 6 || password.length < 8) {
             notifyConsentNeeded()
             stopSelf()
             return START_NOT_STICKY
         }
+        prefs.edit().putBoolean("host_enabled", true).apply()
 
-        serverUrl = intent.getStringExtra(EXTRA_SERVER_URL).orEmpty()
-        pairingCode = intent.getStringExtra(EXTRA_CODE).orEmpty()
-        password = intent.getStringExtra(EXTRA_PASSWORD).orEmpty()
-        fps = intent.getIntExtra(EXTRA_FPS, 8).coerceIn(1, 20)
-        jpegQuality = intent.getIntExtra(EXTRA_QUALITY, 55).coerceIn(20, 90)
-        maxWidth = intent.getIntExtra(EXTRA_MAX_WIDTH, 720).coerceIn(360, 1280)
-        reconnectBaseSec = intent.getIntExtra(EXTRA_RECONNECT_SEC, 4).coerceIn(2, 30)
-        keepAwake = intent.getBooleanExtra(EXTRA_KEEP_AWAKE, true)
-
-        startForegroundWithType(buildNotification(statusText))
+        // Foreground first (dataSync type works without projection consent,
+        // e.g. right after reboot); upgraded to mediaProjection type below
+        // once consent data is available.
+        startForegroundWithType(buildNotification(statusText), withProjection = data != null)
         if (keepAwake) acquireWakeLock()
+
+        running = true
+        isRunning = true
+        if (sessionStartMs == 0L) sessionStartMs = System.currentTimeMillis()
+        reconnectAttempt = 0
+        // Fresh socket with current credentials (also after consent grant).
+        generation++
+        try { webSocket?.close(1000, "restarting") } catch (e: Exception) { /* ignore */ }
+        webSocket = null
+        connect()
+
+        if (data == null) {
+            // Boot / no-projection state: relay, control, camera,
+            // notifications and device info work; screen needs one consent
+            // tap on the notification (Android rule, cannot be bypassed).
+            setStatus("Host online. Tap notification to grant screen sharing consent.")
+            sendScreenConsentAck()
+            return START_STICKY
+        }
 
         stopCapture()
         val manager = getSystemService(MediaProjectionManager::class.java)
         val proj = manager.getMediaProjection(resultCode, data)
         if (proj == null) {
-            setStatus("Could not start screen capture. Please try again.")
-            stopEverything()
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-            return START_NOT_STICKY
+            setStatus("Screen consent needed. Tap notification to grant screen sharing.")
+            sendScreenConsentAck()
+            return START_STICKY
         }
         projection = proj
         proj.registerCallback(projectionCallback, mainHandler)
-        running = true
-        isRunning = true
-        sessionStartMs = System.currentTimeMillis()
+        startForegroundWithType(buildNotification(statusText), withProjection = true)
         startCapture(proj)
-        reconnectAttempt = 0
-        connect()
         setStatus("Host running. Waiting for controller…")
         return START_STICKY
     }
@@ -297,7 +329,7 @@ class HostService : Service() {
         val request = try {
             Request.Builder().url(serverUrl).build()
         } catch (e: Exception) {
-            setStatus("Invalid server URL. Fix it in the app and start Host again.")
+            setStatus("Connection problem. Check internet and try again.")
             return
         }
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
@@ -345,8 +377,14 @@ class HostService : Service() {
         val json = try { JSONObject(text) } catch (e: Exception) { return }
         when (json.optString("type")) {
             "auth_ok" -> {
-                setStatus(if (controllerPresent) "Controller connected." else "Host online. Waiting for controller…")
-                if (controllerPresent) sendDeviceInfo()
+                setStatus(
+                    when {
+                        projection == null -> "Host online. Tap notification to grant screen sharing consent."
+                        controllerPresent -> "Controller connected."
+                        else -> "Host online. Waiting for controller…"
+                    }
+                )
+                if (controllerPresent) { sendDeviceInfo(); if (projection == null) sendScreenConsentAck() }
             }
             "peer" -> {
                 controllerPresent = json.optBoolean("present", false)
@@ -354,9 +392,9 @@ class HostService : Service() {
                     if (controllerPresent) "Controller connected."
                     else "Controller disconnected. Host still running, waiting…"
                 )
-                if (controllerPresent) sendDeviceInfo()
+                if (controllerPresent) { sendDeviceInfo(); if (projection == null) sendScreenConsentAck() }
             }
-            "error" -> setStatus("Server: " + json.optString("message", "error"))
+            "error" -> setStatus("Connection problem: " + json.optString("message", "error"))
             "control" -> handleControl(json)
             "ping" -> sendJson(JSONObject().put("type", "pong").put("t", json.optLong("t")))
             "chat" -> {
@@ -839,9 +877,19 @@ class HostService : Service() {
         manager.createNotificationChannel(channel)
     }
 
+    private fun sendScreenConsentAck() {
+        sendJson(
+            JSONObject().put("type", "ack").put("what", "screen")
+                .put("on", false).put("error", "consent_needed")
+        )
+    }
+
     private fun buildNotification(text: String): Notification {
         val openIntent = PendingIntent.getActivity(
-            this, 0, Intent(this, MainActivity::class.java),
+            this, 0,
+            Intent(this, MainActivity::class.java)
+                .putExtra("grant_consent", projection == null)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val stopIntent = PendingIntent.getService(
@@ -850,7 +898,7 @@ class HostService : Service() {
         )
         return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher)
-            .setContentTitle("CTH Remote Support — sharing screen")
+            .setContentTitle(if (projection != null) "CTH Remote Support — sharing screen" else "CTH Remote Support — tap to share screen")
             .setContentText(text)
             .setOngoing(true)
             .setContentIntent(openIntent)
@@ -879,12 +927,18 @@ class HostService : Service() {
         manager.notify(NOTIFICATION_ID + 2, notification)
     }
 
-    private fun startForegroundWithType(notification: Notification) {
+    private fun startForegroundWithType(notification: Notification, withProjection: Boolean) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID, notification,
+            val type = if (withProjection)
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            )
+            else
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            try {
+                startForeground(NOTIFICATION_ID, notification, type)
+            } catch (e: Exception) {
+                // Fall back so the visible service/notification still starts.
+                try { startForeground(NOTIFICATION_ID, notification) } catch (e2: Exception) { /* ignore */ }
+            }
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
@@ -948,7 +1002,9 @@ class HostService : Service() {
         const val FRAME_SCREEN: Byte = 1
         const val FRAME_CAMERA: Byte = 2
 
+        const val SERVER_URL = "wss://cth-remote-support-relay.onrender.com"
         const val ACTION_STOP = "com.mehebub.remotesupport.STOP_HOST"
+        const val ACTION_BOOT_START = "com.mehebub.remotesupport.BOOT_START_HOST"
         const val ACTION_FILE_ACCEPT = "com.mehebub.remotesupport.FILE_ACCEPT"
         const val ACTION_FILE_REJECT = "com.mehebub.remotesupport.FILE_REJECT"
         const val EXTRA_RESULT_CODE = "result_code"
@@ -979,7 +1035,6 @@ class HostService : Service() {
             val intent = Intent(context, HostService::class.java).apply {
                 putExtra(EXTRA_RESULT_CODE, resultCode)
                 putExtra(EXTRA_DATA, data)
-                putExtra(EXTRA_SERVER_URL, serverUrl)
                 putExtra(EXTRA_CODE, code)
                 putExtra(EXTRA_PASSWORD, password)
                 putExtra(EXTRA_FPS, fps)
@@ -993,6 +1048,20 @@ class HostService : Service() {
             } else {
                 context.startService(intent)
             }
+        }
+
+        /** Reboot auto-connect: relay/control/camera/notifications come up
+         *  immediately; screen capture waits for one consent tap. */
+        fun startAfterBoot(context: Context) {
+            val intent = Intent(context, HostService::class.java)
+                .setAction(ACTION_BOOT_START)
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            } catch (e: Exception) { /* MIUI/Android may block; app open retries */ }
         }
 
         fun stop(context: Context) {

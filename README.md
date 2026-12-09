@@ -1,4 +1,4 @@
-# CTH Remote Support v2.0.0
+# CTH Remote Support v2.1.0
 
 সম্মতিভিত্তিক রিমোট সাপোর্ট অ্যাপ — একই APK দুই ফোনে চলবে।
 
@@ -11,8 +11,9 @@ Developer: **MEHEBUB HASAN SHIMUL**
 
 ## বর্তমান অবস্থা
 
-- ✅ Relay server Render-এ live: `wss://cth-remote-support-relay.onrender.com`
-- ✅ Server URL অ্যাপে default হিসেবে বসানো আছে — আলাদা করে লিখতে হবে না
+- ✅ Relay server live এবং অ্যাপের ভেতরে built-in — server link UI-তে দেখা যায় না, লিখতেও হয় না
+- ✅ প্রফেশনাল UI: হোম / Controller / সেটিংস / হিস্টরি bottom navigation, status pill, rounded card
+- ✅ রিবুটের পর Host auto-connect (সেটিংসে বন্ধ করা যায়)
 - ✅ GitHub Actions workflow যোগ করা আছে — push হলেই APK build হয়ে Releases-এ যাবে
 - 📥 APK ডাউনলোড: https://github.com/mehebubhasanshimul/cth-remote-support/releases/latest/download/app-debug.apk
 
@@ -27,7 +28,7 @@ Developer: **MEHEBUB HASAN SHIMUL**
 ## সেটআপ
 
 ### বাসার ফোনে (Host) — একবার
-1. APK ইনস্টল করো। Server URL default বসানোই আছে।
+1. APK ইনস্টল করো। Server link built-in, কিছু বসাতে হবে না।
 2. Pairing Code (কমপক্ষে ৬ অক্ষর) আর Password (কমপক্ষে ৮ অক্ষর) বসাও।
 3. Accessibility-তে **CTH Remote Support Control** ON করো।
 4. Battery Unrestricted Allow দাও, MIUI Autostart ON করো।
@@ -41,7 +42,7 @@ Developer: **MEHEBUB HASAN SHIMUL**
 
 ## সীমাবদ্ধতা
 
-- ফোন রিবুট হলে বা consent শেষ হলে Host-এ আবার Start + consent লাগবে।
+- **রিবুটের পর:** Host চালু থাকলে ফোন ওপেন হওয়ার সাথে সাথে নিজে relay-তে auto-connect হবে — কন্ট্রোল, ক্যামেরা, নোটিফিকেশন, ডিভাইস তথ্য চলবে। কিন্তু **স্ক্রিন দেখতে Android-এর consent একবার দিতেই হবে** (Android-এর নিয়ম, কোনো অ্যাপ এড়াতে পারে না) — Host ফোনের notification-এ ট্যাপ করলেই consent স্ক্রিন আসবে, এক ট্যাপেই স্ক্রিন চালু। MIUI-তে Autostart ON না থাকলে রিবুটে auto-connect আটকে যেতে পারে।
 - লক স্ক্রিনে ছবি কালো/লক দেখা যাবে; PIN আনলক করা যাবে না।
 - MIUI সার্ভিস বন্ধ করে দিতে পারে — Autostart + Battery Unrestricted জরুরি।
 - Render free plan-এ প্রথম কানেকশনে ৩০–৬০ সেকেন্ড লাগতে পারে; অ্যাপ auto-reconnect করে।

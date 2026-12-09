@@ -55,7 +55,7 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.min
 
 /**
- * CTH Remote Support v2 — one APK, two modes.
+ * CTH Remote Support v2.1 — one APK, two modes.
  * Host (home phone): explicit MediaProjection consent, visible foreground
  * service notification, optional auto-minimize to Home after Start.
  * Controller (Mehebub's phone): fullscreen live screen, camera view,
@@ -70,7 +70,6 @@ class MainActivity : Activity() {
     private val client = OkHttpClient.Builder().pingInterval(20, TimeUnit.SECONDS).build()
 
     // Views
-    private lateinit var serverField: EditText
     private lateinit var codeField: EditText
     private lateinit var passwordField: EditText
     private lateinit var profileNameField: EditText
@@ -95,6 +94,11 @@ class MainActivity : Activity() {
     private var autoMinimizeSwitch: Switch? = null
     private var confirmControlSwitch: Switch? = null
     private var forwardNotifSwitch: Switch? = null
+    private var bootAutoSwitch: Switch? = null
+    private var currentTab = 0
+    private val tabSections = mutableMapOf<Int, MutableList<View>>()
+    private val tabButtons = mutableListOf<Button>()
+    private var statusPill: TextView? = null
 
     // Controller state
     @Volatile private var controllerWanted = false
@@ -143,6 +147,22 @@ class MainActivity : Activity() {
             runOnUiThread { showHostFileOfferDialog(name, size) }
         }
         mainHandler.post(statsTicker)
+        maybeGrantConsent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        maybeGrantConsent(intent)
+    }
+
+    private fun maybeGrantConsent(intent: Intent?) {
+        if (intent?.getBooleanExtra("grant_consent", false) == true &&
+            prefs().getBoolean("host_enabled", false)
+        ) {
+            intent.removeExtra("grant_consent")
+            mainHandler.postDelayed({ startHost() }, 400L)
+        }
     }
 
     override fun onDestroy() {
@@ -246,21 +266,42 @@ class MainActivity : Activity() {
 
     private fun buildUi() {
         dashboardSections.clear()
+        tabSections.clear()
+        tabButtons.clear()
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(14), dp(14), dp(24))
             setBackgroundColor(Color.parseColor("#0D0E26"))
         }
-        fun section(view: View): View {
+        fun section(view: View, tab: Int = 0): View {
             dashboardSections.add(view)
+            tabSections.getOrPut(tab) { mutableListOf() }.add(view)
             root.addView(view)
             return view
         }
 
         // Header
         val header = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        header.addView(label("CTH Remote Support", 26f, true))
-        header.addView(smallLabel("v2.0.0 • Developer: MEHEBUB HASAN SHIMUL"))
+        val titleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        titleRow.addView(TextView(this).apply {
+            text = "CTH"
+            textSize = 17f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#06130D"))
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                setColor(accentColor()); cornerRadius = dp(14).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(58), dp(58)).apply { setMargins(0, 0, dp(12), 0) }
+        })
+        val titleBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        titleBox.addView(label("CTH Remote Support", 24f, true).apply { setPadding(0, 0, 0, 0) })
+        titleBox.addView(smallLabel("v2.1.0 • Developer: MEHEBUB HASAN SHIMUL").apply { setPadding(0, dp(2), 0, 0) })
+        titleRow.addView(titleBox)
+        header.addView(titleRow)
         header.addView(
             smallLabel(
                 t(
@@ -274,6 +315,17 @@ class MainActivity : Activity() {
         // Status card
         val statusCard = card()
         statusCard.addView(label(t("📡 স্ট্যাটাস", "📡 Status"), 17f, true))
+        statusPill = TextView(this).apply {
+            text = "● " + t("প্রস্তুত", "Ready")
+            textSize = 12f
+            setTextColor(Color.parseColor("#06130D"))
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = GradientDrawable().apply {
+                setColor(accentColor()); cornerRadius = dp(20).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(-2, -2).apply { setMargins(0, dp(2), 0, dp(4)) }
+        }
+        statusCard.addView(statusPill)
         statusView = label(t("প্রস্তুত।", "Ready."), 14f)
         statusCard.addView(statusView)
         statsView = smallLabel("")
@@ -283,9 +335,6 @@ class MainActivity : Activity() {
         // Connection / saved devices card
         val connCard = card()
         connCard.addView(label(t("🔗 কানেকশন ও সেভ করা ডিভাইস", "🔗 Connection & Saved Devices"), 17f, true))
-        connCard.addView(smallLabel("Relay server URL (wss://…)"))
-        serverField = field("wss://cth-remote-support-relay.onrender.com")
-        connCard.addView(serverField)
         connCard.addView(smallLabel(t("Pairing code", "Pairing code")))
         codeField = field("e.g. HOME1234")
         connCard.addView(codeField)
@@ -310,6 +359,7 @@ class MainActivity : Activity() {
         hostCard.addView(label(t("🏠 HOST — বাসার ফোনে", "🏠 HOST — home phone"), 17f, true))
         hostCard.addView(button(t("▶ Start Host (consent আসবে)", "▶ Start Host (consent will appear)"), true) { startHost() })
         hostCard.addView(button(t("⏹ Stop Host", "⏹ Stop Host")) {
+            prefs().edit().putBoolean("host_enabled", false).apply()
             HostService.stop(this)
             setStatus(t("Host বন্ধ করা হয়েছে।", "Host stopped."))
             addLog("Host stopped")
@@ -450,7 +500,7 @@ class MainActivity : Activity() {
             )
         )
         ctrlCard.addView(notifView)
-        section(ctrlCard)
+        section(ctrlCard, 1)
 
         // Settings card
         val settingsCard = card()
@@ -506,11 +556,20 @@ class MainActivity : Activity() {
             p.getBoolean("forward_notifications", false)
         ) { prefs().edit().putBoolean("forward_notifications", it).apply() }
         settingsCard.addView(forwardNotifSwitch)
+        bootAutoSwitch = switchRow(
+            t("🔄 Reboot-এর পর auto-connect (Host)", "🔄 Auto-connect after reboot (Host)"),
+            p.getBoolean("boot_auto_connect", true)
+        ) { prefs().edit().putBoolean("boot_auto_connect", it).apply() }
+        settingsCard.addView(bootAutoSwitch)
+        settingsCard.addView(smallLabel(t(
+            "রিবুটের পর Host নিজে relay-তে কানেক্ট হবে (কন্ট্রোল/ক্যামেরা/নোটিফিকেশন চলবে)। স্ক্রিন দেখতে Android-এর consent একবার দিতে হবে — notification-এ ট্যাপ করলেই consent স্ক্রিন আসবে।",
+            "After reboot the host auto-connects to the relay (control/camera/notifications work). Screen view still needs one Android consent tap — tap the notification to grant it."
+        )))
         settingsCard.addView(button(t("💾 সেটিংস সেভ করো", "💾 Save settings"), true) {
             saveSettings()
             setStatus(t("সেটিংস সেভ হয়েছে।", "Settings saved."))
         })
-        section(settingsCard)
+        section(settingsCard, 2)
 
         // History / log card
         val logCard = card()
@@ -530,12 +589,43 @@ class MainActivity : Activity() {
                 )
             )
         )
-        section(logCard)
+        section(logCard, 3)
 
-        setContentView(ScrollView(this).apply {
+        val scroll = ScrollView(this).apply {
             setBackgroundColor(Color.parseColor("#0D0E26"))
             addView(root)
+            layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
+        }
+        val bottomBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(Color.parseColor("#12132E"))
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            elevation = dp(8).toFloat()
+        }
+        val tabLabels = listOf(
+            "🏠 " + t("হোম", "Home"),
+            "🎮 Controller",
+            "⚙ " + t("সেটিংস", "Settings"),
+            "🕘 " + t("হিস্টরি", "History")
+        )
+        tabLabels.forEachIndexed { index, text ->
+            val b = Button(this).apply {
+                this.text = text
+                isAllCaps = false
+                textSize = 12f
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(2), 0, dp(2), 0) }
+                setOnClickListener { selectTab(index) }
+            }
+            tabButtons.add(b)
+            bottomBar.addView(b)
+        }
+        setContentView(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0D0E26"))
+            addView(scroll)
+            addView(bottomBar)
         })
+        selectTab(currentTab)
         updateResolutionButton()
         updateAccentButton()
     }
@@ -546,8 +636,24 @@ class MainActivity : Activity() {
         HostService.statusListener = { text -> runOnUiThread { setStatus(text) } }
     }
 
+    private fun selectTab(tab: Int) {
+        currentTab = tab
+        for ((key, views) in tabSections) {
+            for (v in views) v.visibility = if (key == tab) View.VISIBLE else View.GONE
+        }
+        tabButtons.forEachIndexed { index, b ->
+            val active = index == tab
+            b.background = GradientDrawable().apply {
+                setColor(if (active) accentColor() else Color.parseColor("#1F2148"))
+                cornerRadius = dp(12).toFloat()
+            }
+            b.setTextColor(if (active) Color.parseColor("#06130D") else Color.WHITE)
+        }
+    }
+
     private fun setStatus(text: String) {
         if (::statusView.isInitialized) statusView.text = text
+        statusPill?.text = "● " + text.take(42)
     }
 
     private fun updateStats() {
@@ -574,7 +680,19 @@ class MainActivity : Activity() {
 
     private fun loadSettings() {
         val p = prefs()
-        serverField.setText(p.getString("server", "wss://cth-remote-support-relay.onrender.com"))
+        // Migration: server link is built-in now; erase any old saved value
+        // and strip it from saved device profiles so it never shows in UI.
+        if (p.contains("server")) p.edit().remove("server").apply()
+        try {
+            val profiles = profilesJson()
+            var changed = false
+            val keys = profiles.keys()
+            while (keys.hasNext()) {
+                val profile = profiles.optJSONObject(keys.next()) ?: continue
+                if (profile.has("server")) { profile.remove("server"); changed = true }
+            }
+            if (changed) p.edit().putString("profiles", profiles.toString()).apply()
+        } catch (e: Exception) { /* ignore */ }
         codeField.setText(p.getString("code", ""))
         passwordField.setText(p.getString("password", ""))
         fpsField.setText(p.getInt("fps", 8).toString())
@@ -584,7 +702,6 @@ class MainActivity : Activity() {
 
     private fun saveSettings() {
         prefs().edit()
-            .putString("server", serverField.text.toString().trim())
             .putString("code", codeField.text.toString().trim())
             .putString("password", passwordField.text.toString())
             .putInt("fps", (fpsField.text.toString().toIntOrNull() ?: 8).coerceIn(1, 20))
@@ -594,14 +711,9 @@ class MainActivity : Activity() {
     }
 
     private fun validateInputs(): Boolean {
-        val server = serverField.text.toString().trim()
         val code = codeField.text.toString().trim()
         val password = passwordField.text.toString()
         when {
-            !server.startsWith("wss://") && !server.startsWith("ws://") -> {
-                setStatus(t("Server URL wss:// দিয়ে শুরু হতে হবে।", "Server URL must start with wss://"))
-                return false
-            }
             code.length < 6 -> {
                 setStatus(t("Pairing code কমপক্ষে ৬ অক্ষরের দাও।", "Pairing code must be at least 6 characters."))
                 return false
@@ -659,7 +771,6 @@ class MainActivity : Activity() {
         if (!validateInputs()) return
         val profiles = profilesJson()
         profiles.put(name, JSONObject()
-            .put("server", serverField.text.toString().trim())
             .put("code", codeField.text.toString().trim())
             .put("password", passwordField.text.toString()))
         prefs().edit().putString("profiles", profiles.toString()).apply()
@@ -681,7 +792,6 @@ class MainActivity : Activity() {
             .setItems(names.toTypedArray()) { _, which ->
                 val name = names[which]
                 val profile = profiles.optJSONObject(name) ?: return@setItems
-                serverField.setText(profile.optString("server"))
                 codeField.setText(profile.optString("code"))
                 passwordField.setText(profile.optString("password"))
                 profileNameField.setText(name)
@@ -757,7 +867,7 @@ class MainActivity : Activity() {
                     context = this,
                     resultCode = resultCode,
                     data = data,
-                    serverUrl = serverField.text.toString().trim(),
+                    serverUrl = HostService.SERVER_URL,
                     code = codeField.text.toString().trim(),
                     password = passwordField.text.toString(),
                     fps = fpsField.text.toString().toIntOrNull() ?: 8,
@@ -766,6 +876,7 @@ class MainActivity : Activity() {
                     reconnectSec = reconnectField.text.toString().toIntOrNull() ?: 4,
                     keepAwake = prefs().getBoolean("keep_awake", true)
                 )
+                prefs().edit().putBoolean("host_enabled", true).apply()
                 addLog("Host started")
                 setStatus(t(
                     "Host চালু হচ্ছে… notification-এ Stop থাকবে।",
@@ -893,12 +1004,7 @@ class MainActivity : Activity() {
     private fun openControllerSocket() {
         if (!controllerWanted) return
         val myGeneration = ++controllerGeneration
-        val request = try {
-            Request.Builder().url(serverField.text.toString().trim()).build()
-        } catch (e: Exception) {
-            setStatus(t("Invalid server URL.", "Invalid server URL."))
-            return
-        }
+        val request = Request.Builder().url(HostService.SERVER_URL).build()
         setStatus(t("Controller connecting…", "Controller connecting…"))
         controllerSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
@@ -979,7 +1085,7 @@ class MainActivity : Activity() {
                 )
                 addLog(if (hostPresent) "Host online" else "Host offline")
             }
-            "error" -> setStatus("Server: " + json.optString("message", "error"))
+            "error" -> setStatus(t("কানেকশন সমস্যা: ", "Connection problem: ") + json.optString("message", "error"))
             "pong" -> latencyMs = System.currentTimeMillis() - json.optLong("t")
             "info" -> showDeviceInfo(json)
             "app_list" -> showAppList(json.optJSONArray("apps"))
@@ -1004,6 +1110,10 @@ class MainActivity : Activity() {
                         }
                     }
                     "torch" -> torchOn = json.optBoolean("on", torchOn)
+                    "screen" -> setStatus(t(
+                        "Host online, কিন্তু স্ক্রিন consent বাকি — বাসার ফোনে notification-এ ট্যাপ করে consent দিতে হবে। কন্ট্রোল/ক্যামেরা/নোটিফিকেশন চলবে।",
+                        "Host online but screen consent pending — tap the notification on the home phone to grant it. Control/camera/notifications still work."
+                    ))
                     "settings" -> setStatus(
                         "Quality: FPS ${json.optInt("fps")}, Q ${json.optInt("quality")}, ${json.optInt("maxWidth")}px"
                     )
