@@ -11,8 +11,8 @@ android {
         applicationId 'com.mehebub.remotesupport'
         minSdk 26
         targetSdk 34
-        versionCode 4
-        versionName '2.2.0'
+        versionCode 5
+        versionName '2.3.0'
     }
 
     buildTypes {
@@ -31,4 +31,5 @@ android {
 
 dependencies {
     implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    implementation 'com.google.zxing:core:3.5.3'
 }

@@ -38,6 +38,9 @@ import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.EncodeHintType
+import com.google.zxing.qrcode.QRCodeWriter
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -55,7 +58,7 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.min
 
 /**
- * CTH Remote Support v2.2 — one APK, two modes, elderly-simple easy mode.
+ * CTH Remote Support v2.3 — one APK, two modes, elderly-simple easy mode.
  * Host (home phone): explicit MediaProjection consent, visible foreground
  * service notification, optional auto-minimize to Home after Start.
  * Controller (Mehebub's phone): fullscreen live screen, camera view,
@@ -77,6 +80,7 @@ class MainActivity : Activity() {
     private var easyHostPanel: LinearLayout? = null
     private var easyCodeView: TextView? = null
     private var easyPinView: TextView? = null
+    private var easyQrView: ImageView? = null
     private lateinit var profileNameField: EditText
     private lateinit var fpsField: EditText
     private lateinit var qualityField: EditText
@@ -317,7 +321,7 @@ class MainActivity : Activity() {
         })
         val titleBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         titleBox.addView(label("CTH Remote Support", 24f, true).apply { setPadding(0, 0, 0, 0) })
-        titleBox.addView(smallLabel("v2.2.0 • Developer: MEHEBUB HASAN SHIMUL").apply { setPadding(0, dp(2), 0, 0) })
+        titleBox.addView(smallLabel("v2.3.0 • Developer: MEHEBUB HASAN SHIMUL").apply { setPadding(0, dp(2), 0, 0) })
         titleRow.addView(titleBox)
         header.addView(titleRow)
         header.addView(
@@ -349,6 +353,20 @@ class MainActivity : Activity() {
         easyPinView = label("", 40f, true).apply { gravity = Gravity.CENTER }
         easyHostPanel!!.addView(easyCodeView)
         easyHostPanel!!.addView(easyPinView)
+        easyQrView = ImageView(this).apply {
+            setBackgroundColor(Color.WHITE)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            layoutParams = LinearLayout.LayoutParams(dp(280), dp(280)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                setMargins(0, dp(8), 0, dp(8))
+            }
+            contentDescription = "Pairing QR code"
+        }
+        easyHostPanel!!.addView(easyQrView)
+        easyHostPanel!!.addView(smallLabel(t(
+            "অথবা অন্য ফোনে ‘QR স্ক্যান করুন’ চেপে এই QR স্ক্যান করলেই কানেক্ট হবে।",
+            "Or tap ‘Scan QR’ on the other phone and scan this QR to connect."
+        )).apply { gravity = Gravity.CENTER })
         easyHostPanel!!.addView(hugeButton(t("▶ শুরু করুন", "▶ Start")) { startHost() })
         easyHostPanel!!.addView(smallLabel(t(
             "শুরু চাপলে অনুমতি চাইবে — ‘Start now / এখনই শুরু’ চাপুন। তারপর অ্যাপ নিজে পেছনে চলে যাবে।",
@@ -450,6 +468,11 @@ class MainActivity : Activity() {
             InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
         ).apply { textSize = 26f }
         ctrlCard.addView(ctrlPinField)
+        ctrlCard.addView(hugeButton(t("📷 QR স্ক্যান করুন", "📷 Scan QR")) { startQrScan() })
+        ctrlCard.addView(smallLabel(t(
+            "QR স্ক্যান করলেই কোড/PIN নিজে বসে কানেক্ট হবে। না হলে নিচে হাতে লিখুন।",
+            "Scanning fills the code/PIN and connects automatically. Or type them below."
+        )))
         ctrlCard.addView(hugeButton(t("▶ Connect — কানেক্ট করুন", "▶ Connect")) { connectController() })
         ctrlCard.addView(button(t("⏹ Disconnect — বন্ধ করুন", "⏹ Disconnect")) { disconnectController() })
 
@@ -919,9 +942,64 @@ class MainActivity : Activity() {
         p.edit().putString("code", code).putString("password", pin).apply()
         easyCodeView?.text = t("কোড: ", "Code: ") + code
         easyPinView?.text = "PIN: " + pin
+        easyQrView?.setImageBitmap(makeQrBitmap(code, pin))
         easyHostPanel?.visibility = View.VISIBLE
         setStatus(t("কোড আর PIN অন্য ফোনে দিন, তারপর বড় ‘শুরু করুন’ বাটনে চাপ দিন।",
             "Give the code and PIN to the other phone, then tap the big Start button."))
+    }
+
+    private fun makeQrBitmap(code: String, pin: String): Bitmap? {
+        return try {
+            val payload = "cthremote://pair?code=$code&pin=$pin"
+            val hints = mapOf(EncodeHintType.MARGIN to 2)
+            val matrix = QRCodeWriter().encode(payload, BarcodeFormat.QR_CODE, 640, 640, hints)
+            val bitmap = Bitmap.createBitmap(640, 640, Bitmap.Config.RGB_565)
+            for (x in 0 until 640) {
+                for (y in 0 until 640) {
+                    bitmap.setPixel(x, y, if (matrix.get(x, y)) Color.BLACK else Color.WHITE)
+                }
+            }
+            bitmap
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun startQrScan() {
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(Intent(this, QrScannerActivity::class.java), REQUEST_QR_SCAN)
+        } catch (e: Exception) {
+            setStatus(t("QR স্ক্যানার খোলা যায়নি। কোড/PIN হাতে লিখুন।",
+                "Could not open QR scanner. Type the code/PIN manually."))
+        }
+    }
+
+    private fun handleQrText(text: String) {
+        val uri = try { Uri.parse(text.trim()) } catch (e: Exception) { null }
+        val code = uri?.getQueryParameter("code").orEmpty()
+        val pin = uri?.getQueryParameter("pin").orEmpty()
+        if (uri?.scheme != "cthremote" || code.length < 6 || pin.length < 4 ||
+            !code.all { it.isDigit() } || !pin.all { it.isDigit() }
+        ) {
+            setStatus(t("এটা এই অ্যাপের QR নয়। বাসার ফোনের QR আবার স্ক্যান করুন।",
+                "This is not this app's QR. Scan the home phone QR again."))
+            return
+        }
+        codeField.setText(code)
+        passwordField.setText(pin)
+        if (::ctrlCodeField.isInitialized) ctrlCodeField.setText(code)
+        if (::ctrlPinField.isInitialized) ctrlPinField.setText(pin)
+        saveSettings()
+        selectTab(1)
+        addLog("QR scanned, auto-connecting")
+        setStatus(t("QR পাওয়া গেছে ✅ কানেক্ট হচ্ছে…", "QR found ✅ Connecting…"))
+        if (controllerSocket != null || controllerConnecting) {
+            disconnectController()
+            mainHandler.postDelayed({ connectController() }, 700L)
+        } else {
+            connectController()
+        }
     }
 
     private fun startHost() {
@@ -968,6 +1046,15 @@ class MainActivity : Activity() {
                         home.flags = Intent.FLAG_ACTIVITY_NEW_TASK
                         try { startActivity(home) } catch (e: Exception) { moveTaskToBack(true) }
                     }, 800L)
+                }
+            }
+            REQUEST_QR_SCAN -> {
+                if (resultCode == RESULT_OK) {
+                    val text = data?.getStringExtra("qr_text").orEmpty()
+                    if (text.isNotBlank()) handleQrText(text)
+                } else if (data?.getStringExtra("qr_error") == "camera_denied") {
+                    setStatus(t("ক্যামেরার অনুমতি দেওয়া হয়নি। অনুমতি দিন, অথবা কোড/PIN হাতে লিখুন।",
+                        "Camera permission denied. Allow it, or type the code/PIN manually."))
                 }
             }
             REQUEST_FILE_CONTROLLER, REQUEST_FILE_HOST -> {
@@ -1694,5 +1781,6 @@ class MainActivity : Activity() {
         private const val REQUEST_CAPTURE = 42
         private const val REQUEST_FILE_CONTROLLER = 43
         private const val REQUEST_FILE_HOST = 44
+        private const val REQUEST_QR_SCAN = 45
     }
 }

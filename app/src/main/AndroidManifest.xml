@@ -45,6 +45,11 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".QrScannerActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="false" />
+
         <!-- Visible foreground service: keeps the host session alive in the
              background (app swiped away / screen off) as far as Android and
              MIUI allow. The notification is always shown and has a Stop action. -->
