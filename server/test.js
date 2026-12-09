@@ -44,7 +44,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 (async () => {
   const server = spawn(process.execPath, ['server.js'], {
     cwd: __dirname,
-    env: { ...process.env, PORT: String(PORT) },
+    env: { ...process.env, PORT: String(PORT), MAX_BUFFERED_BYTES: '65536' },
     stdio: 'ignore',
   });
   try {
@@ -122,10 +122,18 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     check('wrong PIN rejected with code', err.code === 'wrong_pin');
     bad.close();
 
-    // Duplicate host rejected
+    // v3.1.0: correct PIN replaces the stale same-role socket.
+    const hostClosed = new Promise((r) => host.once('close', r));
     const dup = await connect('host', 'TESTCODE1', 'password123');
-    const dupErr = await dup.waitFor((m) => m.type === 'error');
-    check('duplicate host rejected with code', dupErr.code === 'role_taken');
+    check('stale host replaced by correct PIN',
+      (await dup.waitFor((m) => m.type === 'auth_ok')).role === 'host');
+    await Promise.race([hostClosed, sleep(2000)]);
+    check('old host socket closed after replacement', host.readyState !== 1);
+    // Wrong PIN must NOT replace the live host.
+    const badReplace = await connect('host', 'TESTCODE1', 'wrongpassword');
+    check('wrong PIN cannot replace host',
+      (await badReplace.waitFor((m) => m.type === 'error')).code === 'wrong_pin');
+    badReplace.close();
     dup.close();
 
     // Easy mode: 6-digit code + 4-digit PIN
@@ -140,20 +148,20 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       (await resetHost.waitFor((m) => m.type === 'auth_ok')).role === 'host');
 
     // Many wrong PINs must not lock out the correct PIN (same IP/code),
-    // and duplicate-role errors must not count as failures.
+    // and stale-role replacement must still work.
     for (let i = 0; i < 35; i += 1) {
       const wrong = await connect('controller', '965960', '0000');
       await wrong.waitFor((m) => m.type === 'error');
       wrong.close();
     }
     const dup2 = await connect('host', '965960', '9876');
-    check('duplicate host still role_taken after wrong PINs',
-      (await dup2.waitFor((m) => m.type === 'error')).code === 'role_taken');
-    dup2.close();
+    check('correct PIN replaces stale host after wrong PINs',
+      (await dup2.waitFor((m) => m.type === 'auth_ok')).role === 'host');
     const easyCtrl = await connect('controller', '965960', '9876');
     check('correct PIN works after many wrong attempts',
       (await easyCtrl.waitFor((m) => m.type === 'auth_ok')).role === 'controller');
     easyCtrl.close();
+    dup2.close();
     resetHost.close();
     await sleep(300);
 
@@ -169,6 +177,32 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       (await afterInvalid.waitFor((m) => m.type === 'auth_ok')).role === 'host');
     afterInvalid.close();
 
+
+    // Slow consumer: flood frames at a paused controller; server must
+    // drop frames (backpressure) instead of queueing them all.
+    const slowHost = await connect('host', 'SLOWCODE1', '1234');
+    await slowHost.waitFor((m) => m.type === 'auth_ok');
+    const slowCtrl = await connect('controller', 'SLOWCODE1', '1234');
+    await slowCtrl.waitFor((m) => m.type === 'auth_ok');
+    slowCtrl._socket.pause();
+    const bigFrame = Buffer.alloc(256 * 1024, 0x61);
+    for (let i = 0; i < 40; i += 1) slowHost.send(bigFrame);
+    let dropped = 0;
+    for (let i = 0; i < 20 && dropped === 0; i += 1) {
+      await sleep(250);
+      const health = await new Promise((resolve) => {
+        require('http').get(`http://127.0.0.1:${PORT}/health`, (res) => {
+          let body = '';
+          res.on('data', (c) => { body += c; });
+          res.on('end', () => resolve(JSON.parse(body)));
+        }).on('error', () => resolve({}));
+      });
+      dropped = health.droppedFrames || 0;
+    }
+    check('slow consumer frames dropped (backpressure)', dropped > 0);
+    slowCtrl._socket.resume();
+    slowHost.close();
+    slowCtrl.close();
 
     host.close();
     ctrl.close();

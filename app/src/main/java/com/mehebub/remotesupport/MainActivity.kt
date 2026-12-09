@@ -59,11 +59,12 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.math.min
 
 /**
- * CTH Remote Support v3.0.0 Pro (all features free) — one APK, two modes, elderly-simple easy mode.
+ * CTH Remote Support v3.1.0 Pro (all features free) — one APK, two modes, elderly-simple easy mode.
  * Host (home phone): explicit MediaProjection consent, visible foreground
  * service notification, optional auto-minimize to Home after Start.
  * Controller (Mehebub's phone): fullscreen live screen, camera view,
@@ -75,7 +76,7 @@ import kotlin.math.min
 class MainActivity : Activity() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val client = OkHttpClient.Builder().pingInterval(20, TimeUnit.SECONDS).build()
+    private val client = OkHttpClient.Builder().pingInterval(10, TimeUnit.SECONDS).build()
 
     // Views
     private lateinit var codeField: EditText
@@ -125,6 +126,11 @@ class MainActivity : Activity() {
     private var controllerNameField: EditText? = null
     private var sessionBytesTotal = 0L
     private var sessionStatsCounted = false
+    private var sessionAccountedSec = 0L
+    private var sessionAccountedBytes = 0L
+    private var lastStatsCheckpointMs = 0L
+    private var lastPongMs = 0L
+    private var statsTick = 0
     private var lastActivityMs = System.currentTimeMillis()
     private val latencyHistory = mutableListOf<Float>()
     private var reconnectDeadlineMs = 0L
@@ -147,9 +153,17 @@ class MainActivity : Activity() {
     @Volatile private var controllerConnecting = false
     @Volatile private var controllerAuthFailed = false
     private var controllerReconnectScheduled = false
+    private var controllerReconnectRunnable: Runnable? = null
     private var controllerAttempt = 0
     private var controllerGeneration = 0
     @Volatile private var lastBitmap: Bitmap? = null
+    // Latest-frame-only decode pipeline: JPEG decoding runs on a single
+    // background thread; while it is busy, newer frames replace the
+    // pending one instead of queueing stale video.
+    private val frameExecutor = Executors.newSingleThreadExecutor()
+    private val frameLock = Any()
+    private var pendingFrame: Pair<Byte, ByteArray>? = null
+    private var frameWorkerRunning = false
     private var hostPresent = false
     private var controlConfirmed = false
     private var sessionStartMs = 0L
@@ -173,7 +187,12 @@ class MainActivity : Activity() {
     private val statsTicker = object : Runnable {
         override fun run() {
             updateStats()
-            if (controllerWanted) {
+            statsTick++
+            // Ping every 2s, only with a live host and an uncongested
+            // socket, so latency measures the network — not a frame queue.
+            if (controllerWanted && hostPresent && statsTick % 2 == 0 &&
+                (controllerSocket?.queueSize() ?: Long.MAX_VALUE) < 64 * 1024L
+            ) {
                 sendRaw(JSONObject().put("type", "ping").put("t", System.currentTimeMillis()))
             }
             mainHandler.postDelayed(this, 1000L)
@@ -230,6 +249,8 @@ class MainActivity : Activity() {
         mainHandler.removeCallbacks(statsTicker)
         HostService.approvalListener = null
         try { unregisterReceiver(downloadReceiver) } catch (e: Exception) { /* ignore */ }
+        cancelControllerReconnect()
+        frameExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -252,9 +273,9 @@ class MainActivity : Activity() {
             cornerRadius = dp(16).toFloat()
             setStroke(dp(1), Color.parseColor("#2A2D5C"))
         }
-        setPadding(dp(14), dp(10), dp(14), dp(14))
+        setPadding(dp(16), dp(12), dp(16), dp(16))
         layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
-            setMargins(0, dp(8), 0, dp(8))
+            setMargins(0, dp(6), 0, dp(6))
         }
     }
 
@@ -363,7 +384,7 @@ class MainActivity : Activity() {
         })
         val titleBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         titleBox.addView(label("CTH Remote Support", 24f, true).apply { setPadding(0, 0, 0, 0) })
-        titleBox.addView(smallLabel("v3.0.0 Pro • সব ফিচার ফ্রি • Developer: MEHEBUB HASAN SHIMUL").apply { setPadding(0, dp(2), 0, 0) })
+        titleBox.addView(smallLabel("v3.1.0 Pro • সব ফিচার ফ্রি • Developer: MEHEBUB HASAN SHIMUL").apply { setPadding(0, dp(2), 0, 0) })
         titleRow.addView(titleBox)
         header.addView(titleRow)
         header.addView(
@@ -425,13 +446,16 @@ class MainActivity : Activity() {
         statusCard.addView(label(t("📡 স্ট্যাটাস", "📡 Status"), 17f, true))
         statusPill = TextView(this).apply {
             text = "● " + t("প্রস্তুত", "Ready")
-            textSize = 12f
+            textSize = 13f
             setTextColor(Color.parseColor("#06130D"))
-            setPadding(dp(10), dp(4), dp(10), dp(4))
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+            isSingleLine = false
+            maxLines = 3
+            ellipsize = null
             background = GradientDrawable().apply {
-                setColor(accentColor()); cornerRadius = dp(20).toFloat()
+                setColor(accentColor()); cornerRadius = dp(14).toFloat()
             }
-            layoutParams = LinearLayout.LayoutParams(-2, -2).apply { setMargins(0, dp(2), 0, dp(4)) }
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, dp(2), 0, dp(6)) }
         }
         statusCard.addView(statusPill)
         statusView = label(t("প্রস্তুত।", "Ready."), 14f)
@@ -633,10 +657,10 @@ class MainActivity : Activity() {
             }
         ))
         ctrlCard.addView(buttonRow(
-            rowButton(t("🐢 Low", "🐢 Low")) { sendQualityPreset(4, 40, 480) },
-            rowButton(t("⚖ Balanced", "⚖ Balanced")) { sendQualityPreset(8, 55, 720) },
-            rowButton(t("🚀 High", "🚀 High")) { sendQualityPreset(12, 70, 960) },
-            rowButton(t("🔥 Ultra", "🔥 Ultra")) { sendQualityPreset(16, 85, 1080) }
+            rowButton(t("🐢 Low", "🐢 Low")) { sendQualityPreset(5, 35, 480) },
+            rowButton(t("⚖ Fast", "⚖ Fast")) { sendQualityPreset(10, 45, 720) },
+            rowButton(t("🚀 High", "🚀 High")) { sendQualityPreset(12, 60, 960) },
+            rowButton(t("🔥 Ultra", "🔥 Ultra")) { sendQualityPreset(15, 75, 1080) }
         ))
         ctrlCard.addView(buttonRow(
             rowButton(t("✏️ আঁকুন (Annotation)", "✏️ Annotate")) { toggleAnnotate() }.also { annotateButton = it },
@@ -681,15 +705,15 @@ class MainActivity : Activity() {
         val fpsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val fpsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         fpsBox.addView(smallLabel("FPS (1–20)"))
-        fpsField = field("8", InputType.TYPE_CLASS_NUMBER)
+        fpsField = field("10", InputType.TYPE_CLASS_NUMBER)
         fpsBox.addView(fpsField)
         val qualityBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         qualityBox.addView(smallLabel(t("JPEG quality (20–90)", "JPEG quality (20–90)")))
-        qualityField = field("55", InputType.TYPE_CLASS_NUMBER)
+        qualityField = field("45", InputType.TYPE_CLASS_NUMBER)
         qualityBox.addView(qualityField)
         val reconnectBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         reconnectBox.addView(smallLabel(t("Reconnect (sec)", "Reconnect (sec)")))
-        reconnectField = field("4", InputType.TYPE_CLASS_NUMBER)
+        reconnectField = field("1", InputType.TYPE_CLASS_NUMBER)
         reconnectBox.addView(reconnectField)
         fpsRow.addView(fpsBox, LinearLayout.LayoutParams(0, -2, 1f))
         fpsRow.addView(qualityBox, LinearLayout.LayoutParams(0, -2, 1f))
@@ -739,7 +763,7 @@ class MainActivity : Activity() {
             "After reboot the host auto-connects to the relay (control/camera/notifications work). Screen view still needs one Android consent tap — tap the notification to grant it."
         )))
         settingsCard.addView(label(t("⭐ Pro সেটিংস (সব ফ্রি)", "⭐ Pro settings (all free)"), 16f, true))
-        settingsCard.addView(smallLabel(t("বর্তমান ভার্সন: v3.0.0 (6)", "Current version: v3.0.0 (6)")))
+        settingsCard.addView(smallLabel(t("বর্তমান ভার্সন: v3.1.0 (7)", "Current version: v3.1.0 (7)")))
         settingsCard.addView(button(t("🔄 আপডেট চেক করুন (Update Center)", "🔄 Check for update (Update Center)"), true) {
             checkForUpdate(manual = true)
         })
@@ -892,7 +916,7 @@ class MainActivity : Activity() {
 
     private fun setStatus(text: String) {
         if (::statusView.isInitialized) statusView.text = text
-        statusPill?.text = "● " + text.take(42)
+        statusPill?.text = "● " + text
     }
 
     private fun updateStats() {
@@ -909,10 +933,16 @@ class MainActivity : Activity() {
         statsView.text =
             "Host: ${if (hostPresent) "online" else "offline"} • FPS: $fpsNow • ${kbNow} KB/s • " +
                 "Latency: ${if (latencyMs >= 0) "$latencyMs ms" else "—"} • Session: $timer • Camera: $cameraMode"
-        if (controllerWanted && latencyMs >= 0) {
-            latencyHistory.add(latencyMs.toFloat())
-            while (latencyHistory.size > 30) latencyHistory.removeAt(0)
-            latencyGraph?.values = latencyHistory.toList()
+        // Latency history is appended on each real pong (see pong handler),
+        // never repeated from a stale value. No pong for 5s = unknown.
+        if (controllerWanted && hostPresent && lastPongMs > 0 &&
+            System.currentTimeMillis() - lastPongMs > 5000L
+        ) latencyMs = -1L
+        if (sessionStartMs > 0 && controllerWanted &&
+            System.currentTimeMillis() - lastStatsCheckpointMs > 30000L
+        ) {
+            lastStatsCheckpointMs = System.currentTimeMillis()
+            finalizeSessionStats()
         }
         refreshDashboard()
         refreshJobView()
@@ -946,22 +976,29 @@ class MainActivity : Activity() {
             }
             if (changed) p.edit().putString("profiles", profiles.toString()).apply()
         } catch (e: Exception) { /* ignore */ }
+        // v3.1.0 fast profile migration (once): 720px, JPEG 45, 10 FPS,
+        // 1s first reconnect — the old defaults queued seconds of video.
+        if (!p.getBoolean("v31_fast_defaults", false)) {
+            p.edit().putInt("fps", 10).putInt("quality", 45)
+                .putInt("reconnect_sec", 1).putInt("max_width", 720)
+                .putBoolean("v31_fast_defaults", true).apply()
+        }
         codeField.setText(p.getString("code", ""))
         passwordField.setText(p.getString("password", ""))
         if (::ctrlCodeField.isInitialized) ctrlCodeField.setText(p.getString("code", ""))
         if (::ctrlPinField.isInitialized) ctrlPinField.setText(p.getString("password", ""))
-        fpsField.setText(p.getInt("fps", 8).toString())
-        qualityField.setText(p.getInt("quality", 55).toString())
-        reconnectField.setText(p.getInt("reconnect_sec", 4).toString())
+        fpsField.setText(p.getInt("fps", 10).toString())
+        qualityField.setText(p.getInt("quality", 45).toString())
+        reconnectField.setText(p.getInt("reconnect_sec", 1).toString())
     }
 
     private fun saveSettings() {
         prefs().edit()
             .putString("code", codeField.text.toString().trim())
             .putString("password", passwordField.text.toString())
-            .putInt("fps", (fpsField.text.toString().toIntOrNull() ?: 8).coerceIn(1, 20))
-            .putInt("quality", (qualityField.text.toString().toIntOrNull() ?: 55).coerceIn(20, 90))
-            .putInt("reconnect_sec", (reconnectField.text.toString().toIntOrNull() ?: 4).coerceIn(2, 30))
+            .putInt("fps", (fpsField.text.toString().toIntOrNull() ?: 10).coerceIn(1, 20))
+            .putInt("quality", (qualityField.text.toString().toIntOrNull() ?: 45).coerceIn(20, 90))
+            .putInt("reconnect_sec", (reconnectField.text.toString().toIntOrNull() ?: 1).coerceIn(1, 30))
             .putString("controller_name", controllerNameField?.text?.toString()?.trim() ?: prefs().getString("controller_name", ""))
             .apply()
     }
@@ -1178,7 +1215,7 @@ class MainActivity : Activity() {
         setStatus(t("QR পাওয়া গেছে ✅ কানেক্ট হচ্ছে…", "QR found ✅ Connecting…"))
         if (controllerSocket != null || controllerConnecting) {
             disconnectController()
-            mainHandler.postDelayed({ connectController() }, 700L)
+            connectController()
         } else {
             connectController()
         }
@@ -1209,10 +1246,10 @@ class MainActivity : Activity() {
                     serverUrl = HostService.SERVER_URL,
                     code = codeField.text.toString().trim(),
                     password = passwordField.text.toString(),
-                    fps = fpsField.text.toString().toIntOrNull() ?: 8,
-                    quality = qualityField.text.toString().toIntOrNull() ?: 55,
+                    fps = fpsField.text.toString().toIntOrNull() ?: 10,
+                    quality = qualityField.text.toString().toIntOrNull() ?: 45,
                     maxWidth = resolution(),
-                    reconnectSec = reconnectField.text.toString().toIntOrNull() ?: 4,
+                    reconnectSec = reconnectField.text.toString().toIntOrNull() ?: 1,
                     keepAwake = prefs().getBoolean("keep_awake", true)
                 )
                 prefs().edit().putBoolean("host_enabled", true).apply()
@@ -1329,11 +1366,21 @@ class MainActivity : Activity() {
     // Controller
     // ------------------------------------------------------------------
 
+    private fun cancelControllerReconnect() {
+        controllerReconnectRunnable?.let { mainHandler.removeCallbacks(it) }
+        controllerReconnectRunnable = null
+        controllerReconnectScheduled = false
+        reconnectDeadlineMs = 0L
+    }
+
     private fun connectController() {
         if (controllerConnecting || controllerSocket != null) {
             setStatus(t("কানেক্ট হচ্ছে… একটু অপেক্ষা করুন।", "Connecting… please wait."))
             return
         }
+        // Manual/QR connect supersedes any pending auto-reconnect so we
+        // never end up with two controller sockets racing each other.
+        cancelControllerReconnect()
         // Big Controller fields are the source of truth for connecting.
         if (::ctrlCodeField.isInitialized && ctrlCodeField.text.toString().isNotBlank()) {
             codeField.setText(ctrlCodeField.text.toString().trim())
@@ -1349,6 +1396,11 @@ class MainActivity : Activity() {
         sessionStartMs = 0L
         sessionBytesTotal = 0L
         sessionStatsCounted = false
+        sessionAccountedSec = 0L
+        sessionAccountedBytes = 0L
+        lastStatsCheckpointMs = System.currentTimeMillis()
+        latencyMs = -1L
+        lastPongMs = 0L
         lastActivityMs = System.currentTimeMillis()
         addLog("Controller connecting")
         openControllerSocket()
@@ -1359,7 +1411,7 @@ class MainActivity : Activity() {
         controllerWanted = false
         controllerAuthFailed = false
         controllerConnecting = false
-        controllerReconnectScheduled = false
+        cancelControllerReconnect()
         sessionStartMs = 0L
         controllerGeneration++
         hostPresent = false
@@ -1396,20 +1448,11 @@ class MainActivity : Activity() {
                 val kind = data[0]
                 val jpeg = if (kind == HostService.FRAME_SCREEN || kind == HostService.FRAME_CAMERA)
                     data.copyOfRange(1, data.size) else data
-                val bitmap = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) ?: return
                 framesThisSecond++
                 bytesThisSecond += data.size
                 sessionBytesTotal += data.size
                 lastActivityMs = System.currentTimeMillis()
-                runOnUiThread {
-                    if (kind == HostService.FRAME_CAMERA) {
-                        cameraView.setImageBitmap(bitmap)
-                        showCameraView(true)
-                    } else {
-                        lastBitmap = bitmap
-                        screenView.setImageBitmap(bitmap)
-                    }
-                }
+                submitFrame(kind, jpeg)
             }
 
             override fun onMessage(ws: WebSocket, text: String) {
@@ -1436,12 +1479,48 @@ class MainActivity : Activity() {
         })
     }
 
+    /** Latest-frame-only JPEG decode on a background thread. */
+    private fun submitFrame(kind: Byte, jpeg: ByteArray) {
+        synchronized(frameLock) {
+            pendingFrame = kind to jpeg
+            if (frameWorkerRunning) return
+            frameWorkerRunning = true
+        }
+        try {
+            frameExecutor.execute {
+                while (true) {
+                    val frame = synchronized(frameLock) {
+                        val next = pendingFrame
+                        pendingFrame = null
+                        if (next == null) frameWorkerRunning = false
+                        next
+                    } ?: break
+                    val bitmap = try {
+                        BitmapFactory.decodeByteArray(frame.second, 0, frame.second.size)
+                    } catch (e: Exception) { null } ?: continue
+                    runOnUiThread {
+                        if (frame.first == HostService.FRAME_CAMERA) {
+                            cameraView.setImageBitmap(bitmap)
+                            showCameraView(true)
+                        } else {
+                            lastBitmap = bitmap
+                            screenView.setImageBitmap(bitmap)
+                        }
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            synchronized(frameLock) { frameWorkerRunning = false }
+        }
+    }
+
     private fun scheduleControllerReconnect() {
         if (!controllerWanted || controllerAuthFailed || controllerReconnectScheduled) return
         controllerReconnectScheduled = true
         controllerAttempt++
-        val base = (reconnectField.text.toString().toIntOrNull() ?: 4).coerceIn(2, 30)
-        val delaySec = min(60L, base.toLong() shl min(controllerAttempt - 1, 4))
+        // Fast first retry (~1s), then 2/4/8/15, capped at 30s.
+        val base = (reconnectField.text.toString().toIntOrNull() ?: 1).coerceIn(1, 30)
+        val delaySec = min(30L, base.toLong() shl min(controllerAttempt - 1, 4))
         val scheduledGeneration = controllerGeneration
         reconnectDeadlineMs = System.currentTimeMillis() + delaySec * 1000L
         runOnUiThread {
@@ -1450,12 +1529,16 @@ class MainActivity : Activity() {
                 "Connection lost. Reconnecting automatically in ${delaySec}s…"
             ))
         }
-        mainHandler.postDelayed({
+        val runnable = Runnable {
             controllerReconnectScheduled = false
+            controllerReconnectRunnable = null
+            reconnectDeadlineMs = 0L
             if (controllerWanted && !controllerAuthFailed &&
                 scheduledGeneration == controllerGeneration
             ) openControllerSocket()
-        }, delaySec * 1000L)
+        }
+        controllerReconnectRunnable = runnable
+        mainHandler.postDelayed(runnable, delaySec * 1000L)
     }
 
     private fun handleControllerMessage(json: JSONObject) {
@@ -1463,7 +1546,7 @@ class MainActivity : Activity() {
             "auth_ok" -> {
                 controllerConnecting = false
                 controllerAttempt = 0
-                reconnectDeadlineMs = 0L
+                cancelControllerReconnect()
                 if (sessionStartMs == 0L) {
                     sessionStartMs = System.currentTimeMillis()
                     val p = prefs()
@@ -1475,6 +1558,10 @@ class MainActivity : Activity() {
                 }
                 sendRaw(JSONObject().put("type", "control").put("action", "hello")
                     .put("name", controllerDisplayName()))
+                // Push the fast profile so an old host setting cannot queue
+                // seconds of video. Bandwidth saver keeps its low step.
+                if (prefs().getBoolean("bandwidth_saver", false)) applyQualityStep(0)
+                else if (prefs().getBoolean("auto_quality", true)) applyQualityStep(1)
                 setStatus(t("কানেক্ট হয়েছে ✅ বাসার ফোনের স্ক্রিন আসছে…",
                     "Connected ✅ Waiting for the home phone screen…"))
             }
@@ -1486,9 +1573,25 @@ class MainActivity : Activity() {
                         "Home phone not started yet. Ask them to tap Start.")
                 )
                 addLog(if (hostPresent) "Host online" else "Host offline")
+                if (hostPresent) {
+                    if (prefs().getBoolean("bandwidth_saver", false)) applyQualityStep(0)
+                    else if (prefs().getBoolean("auto_quality", true)) applyQualityStep(1)
+                }
             }
             "error" -> {
-                // Auth/role errors: STOP the reconnect loop and wait for the
+                if (json.optString("code") == "role_taken") {
+                    // Old relay holding a stale socket: brief retry; the new
+                    // relay replaces stale sockets on correct PIN.
+                    controllerConnecting = false
+                    setStatus(t("আগের কানেকশন বন্ধ হচ্ছে, আবার চেষ্টা হচ্ছে…",
+                        "Previous connection is closing, retrying…"))
+                    addLog("Controller role_taken, retrying")
+                    try { controllerSocket?.close(1000, "role taken retry") } catch (e: Exception) { /* ignore */ }
+                    controllerSocket = null
+                    scheduleControllerReconnect()
+                    return
+                }
+                // Auth errors: STOP the reconnect loop and wait for the
                 // user. Retrying wrong credentials is what caused the
                 // 'Too many failed attempts' lockout.
                 finalizeSessionStats()
@@ -1503,9 +1606,6 @@ class MainActivity : Activity() {
                     "rate_limited" -> t(
                         "অনেকবার ভুল PIN দেওয়া হয়েছে। একটু অপেক্ষা করে সঠিক PIN দিন।",
                         "Too many wrong PINs. Wait a bit, then enter the correct PIN.")
-                    "role_taken" -> t(
-                        "এই কোডে অন্য ফোন ইতিমধ্যে কানেক্ট আছে। আগের ফোনে Disconnect করে আবার চেষ্টা করুন।",
-                        "Another phone is already connected with this code.")
                     else -> json.optString("message", t("কানেকশন সমস্যা।", "Connection problem."))
                 }
                 setStatus(msg)
@@ -1514,7 +1614,11 @@ class MainActivity : Activity() {
                 controllerSocket = null
             }
             "pong" -> {
-                latencyMs = System.currentTimeMillis() - json.optLong("t")
+                latencyMs = (System.currentTimeMillis() - json.optLong("t")).coerceAtLeast(0L)
+                lastPongMs = System.currentTimeMillis()
+                latencyHistory.add(latencyMs.toFloat())
+                while (latencyHistory.size > 30) latencyHistory.removeAt(0)
+                latencyGraph?.values = latencyHistory.toList()
                 if (pingTestRemaining > 0) {
                     pingTestResults.add(latencyMs)
                     pingTestRemaining--
@@ -1758,7 +1862,9 @@ class MainActivity : Activity() {
         prefs().edit().putInt("max_width", maxWidth).apply()
         updateResolutionButton()
         saveSettings()
-        sendControlAction(
+        // Quality changes are not "control" — never gate them behind the
+        // confirm-control dialog (auto-quality must work unattended).
+        doSendControl(
             "settings",
             JSONObject().put("fps", fps).put("quality", quality).put("maxWidth", maxWidth)
         )
@@ -2011,7 +2117,7 @@ class MainActivity : Activity() {
 
 
     // ------------------------------------------------------------------
-    // v3.0.0 PRO — all features free, no paywall
+    // v3.1.0 PRO — all features free, no paywall
     // ------------------------------------------------------------------
 
     private fun controllerDisplayName(): String {
@@ -2025,7 +2131,7 @@ class MainActivity : Activity() {
         val info = packageManager.getPackageInfo(packageName, 0)
         if (Build.VERSION.SDK_INT >= 28) info.longVersionCode
         else info.versionCode.toLong()
-    } catch (e: Exception) { 6L }
+    } catch (e: Exception) { 7L }
 
     // ---- Update Center ----
     private fun checkForUpdate(manual: Boolean) {
@@ -2050,7 +2156,7 @@ class MainActivity : Activity() {
                             AlertDialog.Builder(this)
                                 .setTitle(t("🔄 নতুন আপডেট: v$remoteName", "🔄 Update available: v$remoteName"))
                                 .setMessage(
-                                    t("বর্তমান ভার্সন: v3.0.0\n\n", "Current version: v3.0.0\n\n") + notes
+                                    t("বর্তমান ভার্সন: v3.1.0\n\n", "Current version: v3.1.0\n\n") + notes
                                 )
                                 .setPositiveButton(t("এখনই আপডেট", "Update now")) { _, _ ->
                                     downloadUpdate(apkUrl, remoteName)
@@ -2059,7 +2165,7 @@ class MainActivity : Activity() {
                                 .show()
                             addLog("Update available: v$remoteName")
                         } else if (manual) {
-                            setStatus(t("✅ অ্যাপ আপ-টু-ডেট আছে (v3.0.0)।", "✅ App is up to date (v3.0.0)."))
+                            setStatus(t("✅ অ্যাপ আপ-টু-ডেট আছে (v3.1.0)।", "✅ App is up to date (v3.1.0)."))
                         }
                     }
                 }
@@ -2124,14 +2230,22 @@ class MainActivity : Activity() {
     }
 
     // ---- Pro dashboard / stats ----
+    /** Incremental checkpoint: adds only the unaccounted delta, so the
+     *  dashboard total grows during the session (not just on disconnect)
+     *  and reconnects never double-count. */
     private fun finalizeSessionStats() {
-        if (sessionStartMs <= 0L || sessionStatsCounted) return
-        sessionStatsCounted = true
+        if (sessionStartMs <= 0L) return
         val durationSec = ((System.currentTimeMillis() - sessionStartMs) / 1000L).coerceAtLeast(0L)
+        val deltaSec = (durationSec - sessionAccountedSec).coerceAtLeast(0L)
+        val deltaBytes = (sessionBytesTotal - sessionAccountedBytes).coerceAtLeast(0L)
+        if (deltaSec == 0L && deltaBytes == 0L) return
+        sessionStatsCounted = true
+        sessionAccountedSec = durationSec
+        sessionAccountedBytes = sessionBytesTotal
         val p = prefs()
         p.edit()
-            .putLong("stat_total_sec", p.getLong("stat_total_sec", 0L) + durationSec)
-            .putLong("stat_total_bytes", p.getLong("stat_total_bytes", 0L) + sessionBytesTotal)
+            .putLong("stat_total_sec", p.getLong("stat_total_sec", 0L) + deltaSec)
+            .putLong("stat_total_bytes", p.getLong("stat_total_bytes", 0L) + deltaBytes)
             .apply()
     }
 
@@ -2158,11 +2272,15 @@ class MainActivity : Activity() {
             latencyMs > 400 -> t("ধীর 🔴", "slow 🔴")
             else -> t("মাপা হচ্ছে…", "measuring…")
         }
+        val liveSec = if (sessionStartMs > 0 && controllerWanted)
+            (((System.currentTimeMillis() - sessionStartMs) / 1000L) - sessionAccountedSec)
+                .coerceAtLeast(0L) else 0L
+        val liveBytes = (sessionBytesTotal - sessionAccountedBytes).coerceAtLeast(0L)
         view.text =
-            t("সেশন: ${p.getInt("stat_sessions", 0)}টি • মোট সময়: ${formatDuration(p.getLong("stat_total_sec", 0L))}\n",
-                "Sessions: ${p.getInt("stat_sessions", 0)} • Total time: ${formatDuration(p.getLong("stat_total_sec", 0L))}\n") +
-            t("ডাটা ব্যবহার (আনুমানিক): ${formatBytes(p.getLong("stat_total_bytes", 0L) + sessionBytesTotal)}\n",
-                "Data used (approx): ${formatBytes(p.getLong("stat_total_bytes", 0L) + sessionBytesTotal)}\n") +
+            t("সেশন: ${p.getInt("stat_sessions", 0)}টি • মোট সময়: ${formatDuration(p.getLong("stat_total_sec", 0L) + liveSec)}\n",
+                "Sessions: ${p.getInt("stat_sessions", 0)} • Total time: ${formatDuration(p.getLong("stat_total_sec", 0L) + liveSec)}\n") +
+            t("ডাটা ব্যবহার (আনুমানিক): ${formatBytes(p.getLong("stat_total_bytes", 0L) + liveBytes)}\n",
+                "Data used (approx): ${formatBytes(p.getLong("stat_total_bytes", 0L) + liveBytes)}\n") +
             t("শেষ সেশন: $lastText • কানেকশন: $health",
                 "Last session: $lastText • Health: $health")
     }
@@ -2296,7 +2414,7 @@ class MainActivity : Activity() {
                             selectTab(1)
                             if (controllerSocket != null || controllerConnecting) {
                                 disconnectController()
-                                mainHandler.postDelayed({ connectController() }, 700L)
+                                connectController()
                             } else connectController()
                         }
                     }
@@ -2600,8 +2718,8 @@ class MainActivity : Activity() {
     // ---- Adaptive quality / bandwidth saver / idle ----
     private fun applyQualityStep(step: Int) {
         val presets = listOf(
-            intArrayOf(4, 40, 480), intArrayOf(8, 55, 720),
-            intArrayOf(12, 70, 960), intArrayOf(16, 85, 1080)
+            intArrayOf(5, 35, 480), intArrayOf(10, 45, 720),
+            intArrayOf(12, 60, 960), intArrayOf(15, 75, 1080)
         )
         val preset = presets[step.coerceIn(0, 3)]
         sendQualityPreset(preset[0], preset[1], preset[2])
@@ -2613,15 +2731,15 @@ class MainActivity : Activity() {
         if (p.getBoolean("bandwidth_saver", false)) return
         if (!p.getBoolean("auto_quality", true)) return
         val now = System.currentTimeMillis()
-        if (now - lastAutoQualityMs < 10000L) return
+        if (now - lastAutoQualityMs < 8000L) return
         when {
-            (latencyMs > 450 || kbNow > 420) && qualityStep > 0 -> {
+            (latencyMs > 800 || kbNow > 350) && qualityStep > 0 -> {
                 lastAutoQualityMs = now
                 applyQualityStep(qualityStep - 1)
                 setStatus(t("🎚 কানেকশন ধীর — quality কমানো হলো যাতে স্ক্রিন আটকে না যায়।",
                     "🎚 Slow connection — quality lowered to keep the screen smooth."))
             }
-            latencyMs in 0..140 && fpsNow in 1..6 && qualityStep < 2 -> {
+            latencyMs in 0..250 && fpsNow in 1..8 && qualityStep < 2 -> {
                 lastAutoQualityMs = now
                 applyQualityStep(qualityStep + 1)
             }

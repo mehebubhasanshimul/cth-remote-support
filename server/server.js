@@ -4,6 +4,8 @@
  * CTH Remote Support relay.
  *
  * - One room per pairing code, exactly one host + one controller.
+ * - A correct PIN replaces a stale same-role socket (no role_taken loops).
+ * - Binary frames are dropped for slow consumers (backpressure).
  * - First peer to join a code sets the room password (stored only as a
  *   SHA-256 hash in memory); the second peer must present the same
  *   password. Rooms vanish when both peers disconnect.
@@ -26,6 +28,12 @@ const MAX_PAYLOAD = 2 * 1024 * 1024; // 2 MB per frame/message
 const AUTH_TIMEOUT_MS = 10000;
 const MAX_AUTH_FAILURES_PER_CODE_IP = 30;
 const AUTH_FAILURE_WINDOW_MS = 5 * 60 * 1000;
+// v3.1.0 backpressure: if the controller cannot consume frames as fast as
+// the host produces them, drop screen frames instead of queueing seconds
+// of stale video (that queue was the multi-second latency users saw).
+const MAX_BUFFERED_BYTES =
+  parseInt(process.env.MAX_BUFFERED_BYTES || '', 10) || 512 * 1024;
+let droppedFrames = 0;
 
 const rooms = new Map(); // code -> { passwordHash, host, controller }
 const authFailures = new Map(); // `${code}|${ip}` -> { count, firstAt } (wrong PIN only)
@@ -88,7 +96,7 @@ function clearAuthFailures(code, ip) {
 const server = http.createServer((req, res) => {
   if (req.url === '/health' || req.url === '/') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, rooms: rooms.size }));
+    res.end(JSON.stringify({ ok: true, rooms: rooms.size, droppedFrames }));
     return;
   }
   res.writeHead(404, { 'Content-Type': 'text/plain' });
@@ -98,6 +106,8 @@ const server = http.createServer((req, res) => {
 const wss = new WebSocketServer({ server, maxPayload: MAX_PAYLOAD });
 
 wss.on('connection', (ws, req) => {
+  // Small control/ping messages must not wait behind Nagle batching.
+  try { req.socket.setNoDelay(true); } catch { /* ignore */ }
   const ip = (req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown')
     .toString()
     .split(',')[0]
@@ -170,19 +180,12 @@ wss.on('connection', (ws, req) => {
       }
       clearAuthFailures(code, ip);
 
-      if (room[role] && room[role].readyState === WebSocket.OPEN) {
-        // Not a failed attempt: the other phone is simply already in.
-        sendJson(ws, {
-          type: 'error',
-          code: 'role_taken',
-          message: role === 'host'
-            ? 'এই কোডে অন্য ফোন ইতিমধ্যে Host হয়ে আছে। আগের ফোনে Stop করে আবার চেষ্টা করুন।'
-            : 'এই কোডে অন্য ফোন ইতিমধ্যে কানেক্ট আছে। আগের ফোনে Disconnect করে আবার চেষ্টা করুন।',
-        });
-        ws.close(4004, 'role taken');
-        return;
-      }
-
+      // v3.1.0: a correct PIN replaces a stale same-role socket instead
+      // of rejecting with role_taken. Phones that reconnect after a
+      // network drop often leave a half-open socket behind; rejecting the
+      // fresh connection caused endless role_taken loops. The PIN check
+      // above already ran, so only the legitimate phone can replace.
+      const stale = room[role] && room[role] !== ws ? room[role] : null;
       clearTimeout(authTimer);
       ws.authed = true;
       ws.role = role;
@@ -191,6 +194,11 @@ wss.on('connection', (ws, req) => {
       sendJson(ws, { type: 'auth_ok', role });
       sendJson(ws, { type: 'peer', present: Boolean(peerOf(room, role)) });
       notifyPeer(room, role);
+      if (stale && stale.readyState !== WebSocket.CLOSED) {
+        // Room slot already points at the new socket, so the stale
+        // socket's close handler will not clear it or notify the peer.
+        try { stale.close(4005, 'replaced by new connection'); } catch { /* ignore */ }
+      }
       return;
     }
 
@@ -200,8 +208,14 @@ wss.on('connection', (ws, req) => {
     if (!peer || peer.readyState !== WebSocket.OPEN) return;
 
     if (isBinary) {
-      // Screen frames: host -> controller only.
-      if (ws.role === 'host') peer.send(data, { binary: true });
+      // Screen frames: host -> controller only, latest-frame-wins.
+      // Dropping here keeps ping/control from queueing behind stale video.
+      if (ws.role !== 'host') return;
+      if (peer.bufferedAmount > MAX_BUFFERED_BYTES) {
+        droppedFrames += 1;
+        return;
+      }
+      peer.send(data, { binary: true });
       return;
     }
 
@@ -238,7 +252,8 @@ wss.on('connection', (ws, req) => {
   });
 });
 
-// Drop dead connections so rooms free up for auto-reconnect.
+// Drop dead connections quickly (10s ping, terminate on missed pong) so
+// rooms free up and phones reconnect instead of hanging half-open.
 const heartbeat = setInterval(() => {
   for (const ws of wss.clients) {
     if (!ws.isAlive) {
@@ -248,7 +263,7 @@ const heartbeat = setInterval(() => {
     ws.isAlive = false;
     ws.ping();
   }
-}, 30000);
+}, 10000);
 heartbeat.unref();
 
 server.listen(PORT, () => {

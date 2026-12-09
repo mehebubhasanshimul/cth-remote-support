@@ -53,7 +53,7 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Host mode foreground service (v3.0.0 Pro).
+ * Host mode foreground service (v3.1.0 Pro).
  *
  * Consent boundaries (unchanged from v1):
  * - Screen capture only starts from the explicit Android MediaProjection
@@ -71,7 +71,7 @@ class HostService : Service() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val client = OkHttpClient.Builder()
-        .pingInterval(20, TimeUnit.SECONDS)
+        .pingInterval(10, TimeUnit.SECONDS)
         .build()
 
     @Volatile private var running = false
@@ -80,6 +80,8 @@ class HostService : Service() {
     @Volatile private var connecting = false
     @Volatile private var authFailed = false
     private var reconnectScheduled = false
+    private var reconnectRunnable: Runnable? = null
+    private var countdownRunnable: Runnable? = null
     private var reconnectAttempt = 0
     private var generation = 0
     private var sessionStartMs = 0L
@@ -87,10 +89,10 @@ class HostService : Service() {
     private var serverUrl = ""
     private var pairingCode = ""
     private var password = ""
-    @Volatile private var fps = 8
-    @Volatile private var jpegQuality = 55
+    @Volatile private var fps = 10
+    @Volatile private var jpegQuality = 45
     @Volatile private var maxWidth = 720
-    private var reconnectBaseSec = 4
+    private var reconnectBaseSec = 1
     private var keepAwake = true
 
     private var projection: MediaProjection? = null
@@ -166,13 +168,13 @@ class HostService : Service() {
         password = intent?.getStringExtra(EXTRA_PASSWORD)
             ?: prefs.getString("password", "").orEmpty()
         fps = (intent?.getIntExtra(EXTRA_FPS, -1)?.takeIf { it > 0 }
-            ?: prefs.getInt("fps", 8)).coerceIn(1, 20)
+            ?: prefs.getInt("fps", 10)).coerceIn(1, 20)
         jpegQuality = (intent?.getIntExtra(EXTRA_QUALITY, -1)?.takeIf { it > 0 }
-            ?: prefs.getInt("quality", 55)).coerceIn(20, 90)
+            ?: prefs.getInt("quality", 45)).coerceIn(20, 90)
         maxWidth = (intent?.getIntExtra(EXTRA_MAX_WIDTH, -1)?.takeIf { it > 0 }
             ?: prefs.getInt("max_width", 720)).coerceIn(360, 1280)
         reconnectBaseSec = (intent?.getIntExtra(EXTRA_RECONNECT_SEC, -1)?.takeIf { it > 0 }
-            ?: prefs.getInt("reconnect_sec", 4)).coerceIn(2, 30)
+            ?: prefs.getInt("reconnect_sec", 1)).coerceIn(1, 30)
         keepAwake = intent?.getBooleanExtra(EXTRA_KEEP_AWAKE, prefs.getBoolean("keep_awake", true))
             ?: prefs.getBoolean("keep_awake", true)
 
@@ -193,7 +195,7 @@ class HostService : Service() {
         isRunning = true
         authFailed = false
         connecting = false
-        reconnectScheduled = false
+        cancelPendingReconnect()
         if (sessionStartMs == 0L) sessionStartMs = System.currentTimeMillis()
         reconnectAttempt = 0
         // Fresh socket with current credentials (also after consent grant).
@@ -266,12 +268,20 @@ class HostService : Service() {
                 try {
                     image = reader.acquireLatestImage()
                     val now = System.currentTimeMillis()
-                    val frameIntervalMs = (1000L / fps).coerceAtLeast(50L)
+                    // Backpressure: never queue stale frames behind a slow
+                    // network — drop them so the controller sees "now",
+                    // not seconds-old video. Queue pressure also lowers
+                    // effective FPS/quality until it drains.
+                    val queued = webSocket?.queueSize() ?: 0L
+                    val effectiveFps = if (queued > 128 * 1024L) max(3, fps / 2) else fps
+                    val effectiveQuality =
+                        if (queued > 128 * 1024L) max(25, jpegQuality - 15) else jpegQuality
+                    val frameIntervalMs = (1000L / effectiveFps).coerceAtLeast(50L)
                     if (image != null && controllerPresent && webSocket != null &&
-                        now - lastSent >= frameIntervalMs
+                        queued <= 256 * 1024L && now - lastSent >= frameIntervalMs
                     ) {
-                        val jpeg = imageToJpeg(image)
-                        if (jpeg != null) {
+                        val jpeg = imageToJpeg(image, effectiveQuality)
+                        if (jpeg != null && queued + jpeg.size <= 512 * 1024L) {
                             val framed = ByteArray(jpeg.size + 1)
                             framed[0] = FRAME_SCREEN
                             System.arraycopy(jpeg, 0, framed, 1, jpeg.size)
@@ -294,7 +304,7 @@ class HostService : Service() {
         }.apply { name = "host-capture"; isDaemon = true; start() }
     }
 
-    private fun imageToJpeg(image: Image): ByteArray? {
+    private fun imageToJpeg(image: Image, quality: Int = jpegQuality): ByteArray? {
         val plane = image.planes.firstOrNull() ?: return null
         val buffer = plane.buffer
         val pixelStride = plane.pixelStride
@@ -313,7 +323,7 @@ class HostService : Service() {
             bitmap.recycle(); bitmap = scaled
         }
         val out = ByteArrayOutputStream()
-        bitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)
+        bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)
         bitmap.recycle()
         return out.toByteArray()
     }
@@ -380,17 +390,42 @@ class HostService : Service() {
         })
     }
 
+    private fun cancelPendingReconnect() {
+        reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
+        countdownRunnable?.let { mainHandler.removeCallbacks(it) }
+        reconnectRunnable = null
+        countdownRunnable = null
+        reconnectScheduled = false
+    }
+
     private fun scheduleReconnect() {
         if (!running || authFailed || reconnectScheduled) return
         reconnectScheduled = true
         reconnectAttempt++
-        val delaySec = min(60L, reconnectBaseSec.toLong() shl min(reconnectAttempt - 1, 4))
+        // Fast first retry (~1s), then 2/4/8/15, capped at 30s.
+        val delaySec = min(30L, reconnectBaseSec.toLong() shl min(reconnectAttempt - 1, 4))
         val scheduledGeneration = generation
-        setStatus("ইন্টারনেট কেটে গেছে। ${delaySec} সেকেন্ড পরে নিজে আবার কানেক্ট হবে…")
-        mainHandler.postDelayed({
+        val deadline = System.currentTimeMillis() + delaySec * 1000L
+        val countdown = object : Runnable {
+            override fun run() {
+                if (!reconnectScheduled || scheduledGeneration != generation) return
+                val remain = ((deadline - System.currentTimeMillis() + 999L) / 1000L)
+                    .coerceAtLeast(0L)
+                setStatus("ইন্টারনেট কেটে গেছে। ${remain} সেকেন্ড পরে নিজে আবার কানেক্ট হবে…")
+                if (remain > 0L) mainHandler.postDelayed(this, 1000L)
+            }
+        }
+        countdownRunnable = countdown
+        mainHandler.post(countdown)
+        val runnable = Runnable {
             reconnectScheduled = false
+            reconnectRunnable = null
+            countdownRunnable?.let { mainHandler.removeCallbacks(it) }
+            countdownRunnable = null
             if (running && !authFailed && scheduledGeneration == generation) connect()
-        }, delaySec * 1000L)
+        }
+        reconnectRunnable = runnable
+        mainHandler.postDelayed(runnable, delaySec * 1000L)
     }
 
     private fun sendJson(json: JSONObject) {
@@ -403,6 +438,7 @@ class HostService : Service() {
             "auth_ok" -> {
                 connecting = false
                 reconnectAttempt = 0
+                cancelPendingReconnect()
                 setStatus(
                     when {
                         projection == null -> "Host online. Tap notification to grant screen sharing consent."
@@ -439,6 +475,16 @@ class HostService : Service() {
                 }
             }
             "error" -> {
+                if (json.optString("code") == "role_taken") {
+                    // Old relay still holding a stale socket: wait briefly
+                    // and retry; the new relay replaces stale sockets.
+                    connecting = false
+                    setStatus("আগের কানেকশন বন্ধ হচ্ছে, আবার চেষ্টা হচ্ছে…")
+                    try { webSocket?.close(1000, "role taken retry") } catch (e: Exception) { /* ignore */ }
+                    webSocket = null
+                    scheduleReconnect()
+                    return
+                }
                 // Stop retrying wrong credentials; wait for the user to
                 // fix the code/PIN and tap Start again.
                 authFailed = true
@@ -894,10 +940,12 @@ class HostService : Service() {
                         val buffer = image.planes[0].buffer
                         val jpeg = ByteArray(buffer.remaining())
                         buffer.get(jpeg)
-                        val framed = ByteArray(jpeg.size + 1)
-                        framed[0] = FRAME_CAMERA
-                        System.arraycopy(jpeg, 0, framed, 1, jpeg.size)
-                        webSocket?.send(ByteString.of(*framed))
+                        if ((webSocket?.queueSize() ?: 0L) <= 256 * 1024L) {
+                            val framed = ByteArray(jpeg.size + 1)
+                            framed[0] = FRAME_CAMERA
+                            System.arraycopy(jpeg, 0, framed, 1, jpeg.size)
+                            webSocket?.send(ByteString.of(*framed))
+                        }
                         lastCameraFrameMs = now
                     }
                 } catch (e: Exception) {
@@ -1110,6 +1158,7 @@ class HostService : Service() {
         isRunning = false
         controllerPresent = false
         generation++
+        cancelPendingReconnect()
         mainHandler.removeCallbacksAndMessages(null)
         stopCamera()
         if (torchOn) setTorch(false)
@@ -1161,7 +1210,7 @@ class HostService : Service() {
             context: Context, resultCode: Int, data: Intent,
             serverUrl: String, code: String, password: String,
             fps: Int, quality: Int, maxWidth: Int,
-            reconnectSec: Int = 4, keepAwake: Boolean = true
+            reconnectSec: Int = 1, keepAwake: Boolean = true
         ) {
             val intent = Intent(context, HostService::class.java).apply {
                 putExtra(EXTRA_RESULT_CODE, resultCode)

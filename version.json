@@ -1,6 +1,6 @@
 {
-  "versionCode": 6,
-  "versionName": "3.0.0",
+  "versionCode": 7,
+  "versionName": "3.1.0",
   "apkUrl": "https://github.com/mehebubhasanshimul/cth-remote-support/releases/latest/download/app-debug.apk",
-  "notes": "v3.0.0 Pro — সব প্রিমিয়াম ফিচার ফ্রি: Update Center, Pro Dashboard, Device Book, Remote Job Tools (টাইমার/বিল/checklist), Annotation, Auto quality, PIN rotate, Host approval, নতুন প্রফেশনাল লোগো।"
+  "notes": "v3.1.0 — স্থিতি ও গতি ফিক্স: role_taken লুপ বন্ধ (সঠিক PIN-এ পুরোনো কানেকশন বদলে যাবে), স্ক্রিন অনেক দ্রুত (720px/JPEG 45/10 FPS, জমে থাকা ফ্রেম drop), ১ সেকেন্ডে reconnect শুরু, latency graph ও session হিসাব ঠিক।"
 }

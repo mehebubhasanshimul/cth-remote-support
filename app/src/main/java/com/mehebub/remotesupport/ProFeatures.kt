@@ -10,7 +10,7 @@ import android.view.MotionEvent
 import android.view.View
 
 /**
- * v3.0.0 pro helpers (framework only, no AndroidX):
+ * v3.1.0 pro helpers (framework only, no AndroidX):
  * - AnnotationView: local drawing overlay on the controller screen.
  *   Strokes stay on this phone; they are never sent to the host.
  * - BarGraphView: tiny latency/FPS bar graph for the pro dashboard.
@@ -95,7 +95,9 @@ class AnnotationView(context: Context) : View(context) {
     }
 }
 
-/** Minimal bar graph: values normalized to the max, accent-colored bars. */
+/** Latency bar graph with honest scaling: log scale against at least
+ *  1000 ms (so similar values are not all full-height), colored by
+ *  health — green <=150 ms, amber <=400 ms, red above. */
 class BarGraphView(context: Context) : View(context) {
 
     var values: List<Float> = emptyList()
@@ -110,22 +112,39 @@ class BarGraphView(context: Context) : View(context) {
         color = Color.parseColor("#2A2D5C")
         style = Paint.Style.FILL
     }
+    private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#34376B")
+        style = Paint.Style.FILL
+    }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val w = width.toFloat()
         val h = height.toFloat()
         if (w == 0f || h == 0f) return
+        val scale = maxOf(1000f, values.maxOrNull() ?: 0f)
+        fun yFor(value: Float): Float {
+            val ratio = (kotlin.math.ln(1f + value.coerceAtLeast(0f)) /
+                kotlin.math.ln(1f + scale)).coerceIn(0f, 1f)
+            return h - 2f - ratio * (h - 8f)
+        }
+        // Gridlines at 150 / 400 / 1000 ms.
+        for (mark in listOf(150f, 400f, 1000f)) {
+            if (mark <= scale) canvas.drawRect(0f, yFor(mark), w, yFor(mark) + 1f, gridPaint)
+        }
         canvas.drawRect(0f, h - 2f, w, h, basePaint)
         if (values.isEmpty()) return
-        val maxValue = (values.maxOrNull() ?: 1f).coerceAtLeast(1f)
         val slot = w / values.size.coerceAtLeast(1)
         val barWidth = (slot * 0.62f).coerceAtLeast(2f)
-        paint.color = barColor
         values.forEachIndexed { index, value ->
-            val barHeight = (value / maxValue) * (h - 6f)
+            paint.color = when {
+                value <= 150f -> barColor
+                value <= 400f -> Color.parseColor("#FFC400")
+                else -> Color.parseColor("#FF5252")
+            }
+            val top = minOf(yFor(value), h - 4f)
             val left = index * slot + (slot - barWidth) / 2f
-            canvas.drawRect(left, h - 2f - barHeight, left + barWidth, h - 2f, paint)
+            canvas.drawRect(left, top, left + barWidth, h - 2f, paint)
         }
     }
 }
