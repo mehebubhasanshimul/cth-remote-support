@@ -24,7 +24,7 @@ class BootReceiver : BroadcastReceiver() {
         if (!prefs.getBoolean("boot_auto_connect", true)) return
         val code = prefs.getString("code", "").orEmpty()
         val password = prefs.getString("password", "").orEmpty()
-        if (code.length < 6 || password.length < 8) return
+        if (code.length < 6 || password.length < 4) return
         HostService.startAfterBoot(context)
     }
 }

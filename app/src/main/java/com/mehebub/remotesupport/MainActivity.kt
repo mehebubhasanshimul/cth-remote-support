@@ -55,7 +55,7 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.min
 
 /**
- * CTH Remote Support v2.1 — one APK, two modes.
+ * CTH Remote Support v2.2 — one APK, two modes, elderly-simple easy mode.
  * Host (home phone): explicit MediaProjection consent, visible foreground
  * service notification, optional auto-minimize to Home after Start.
  * Controller (Mehebub's phone): fullscreen live screen, camera view,
@@ -72,6 +72,11 @@ class MainActivity : Activity() {
     // Views
     private lateinit var codeField: EditText
     private lateinit var passwordField: EditText
+    private lateinit var ctrlCodeField: EditText
+    private lateinit var ctrlPinField: EditText
+    private var easyHostPanel: LinearLayout? = null
+    private var easyCodeView: TextView? = null
+    private var easyPinView: TextView? = null
     private lateinit var profileNameField: EditText
     private lateinit var fpsField: EditText
     private lateinit var qualityField: EditText
@@ -103,6 +108,9 @@ class MainActivity : Activity() {
     // Controller state
     @Volatile private var controllerWanted = false
     @Volatile private var controllerSocket: WebSocket? = null
+    @Volatile private var controllerConnecting = false
+    @Volatile private var controllerAuthFailed = false
+    private var controllerReconnectScheduled = false
     private var controllerAttempt = 0
     private var controllerGeneration = 0
     @Volatile private var lastBitmap: Bitmap? = null
@@ -238,6 +246,16 @@ class MainActivity : Activity() {
             setOnClickListener { onClick() }
         }
 
+    private fun hugeButton(text: String, onClick: () -> Unit): Button =
+        button(text, true, onClick).apply {
+            textSize = 20f
+            setTypeface(typeface, Typeface.BOLD)
+            minHeight = dp(76)
+            layoutParams = LinearLayout.LayoutParams(-1, dp(76)).apply {
+                setMargins(0, dp(6), 0, dp(6))
+            }
+        }
+
     private fun rowButton(text: String, onClick: () -> Unit): Button =
         button(text, false, onClick).apply {
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(2), dp(3), dp(2), dp(3)) }
@@ -299,18 +317,45 @@ class MainActivity : Activity() {
         })
         val titleBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         titleBox.addView(label("CTH Remote Support", 24f, true).apply { setPadding(0, 0, 0, 0) })
-        titleBox.addView(smallLabel("v2.1.0 • Developer: MEHEBUB HASAN SHIMUL").apply { setPadding(0, dp(2), 0, 0) })
+        titleBox.addView(smallLabel("v2.2.0 • Developer: MEHEBUB HASAN SHIMUL").apply { setPadding(0, dp(2), 0, 0) })
         titleRow.addView(titleBox)
         header.addView(titleRow)
         header.addView(
             smallLabel(
                 t(
-                    "Host = বাসার ফোন (স্ক্রিন শেয়ার করবে)। Controller = তোমার ফোন (দেখবে ও কন্ট্রোল করবে)। দুই ফোনে একই Pairing Code + Password দাও।",
-                    "Host = home phone (shares screen). Controller = your phone (views & controls). Use the same Pairing Code + Password on both."
+                    "সহজ নিয়ম: বাসার ফোনে বড় সবুজ বাটনে চাপ দিন, কোড আর PIN দেখাবে। অন্য ফোনে ওই কোড আর PIN দিয়ে ঢুকুন।",
+                    "Easy: tap the big green button on the home phone to see its code and PIN, then enter them on the other phone."
                 )
             )
         )
         section(header)
+
+        // EASY MODE — two huge buttons only. No typing on the host phone.
+        val easyCard = card()
+        easyCard.addView(hugeButton(t("🏠 এই ফোনে সাহায্য নিন (Host)", "🏠 Get help on this phone (Host)")) {
+            showEasyHost()
+        })
+        easyCard.addView(hugeButton(t("🎮 অন্য ফোনে ঢুকুন (Controller)", "🎮 Enter another phone (Controller)")) {
+            selectTab(1)
+            setStatus(t("কোড আর PIN দিয়ে বড় Connect বাটনে চাপ দিন।",
+                "Enter the code and PIN, then tap the big Connect button."))
+        })
+        easyHostPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+        easyHostPanel!!.addView(label(t("এই নম্বর দুটো অন্য ফোনে দিন:", "Give these two numbers to the other phone:"), 18f, true))
+        easyCodeView = label("", 40f, true).apply { gravity = Gravity.CENTER }
+        easyPinView = label("", 40f, true).apply { gravity = Gravity.CENTER }
+        easyHostPanel!!.addView(easyCodeView)
+        easyHostPanel!!.addView(easyPinView)
+        easyHostPanel!!.addView(hugeButton(t("▶ শুরু করুন", "▶ Start")) { startHost() })
+        easyHostPanel!!.addView(smallLabel(t(
+            "শুরু চাপলে অনুমতি চাইবে — ‘Start now / এখনই শুরু’ চাপুন। তারপর অ্যাপ নিজে পেছনে চলে যাবে।",
+            "Tap Start, then allow screen sharing. The app then moves to the background by itself."
+        )))
+        easyCard.addView(easyHostPanel)
+        section(easyCard)
 
         // Status card
         val statusCard = card()
@@ -335,14 +380,14 @@ class MainActivity : Activity() {
         // Connection / saved devices card
         val connCard = card()
         connCard.addView(label(t("🔗 কানেকশন ও সেভ করা ডিভাইস", "🔗 Connection & Saved Devices"), 17f, true))
-        connCard.addView(smallLabel(t("Pairing code", "Pairing code")))
-        codeField = field("e.g. HOME1234")
+        connCard.addView(smallLabel(t("কোড (৬ সংখ্যা)", "Code (6 digits)")))
+        codeField = field("123456", InputType.TYPE_CLASS_NUMBER).apply { textSize = 22f }
         connCard.addView(codeField)
-        connCard.addView(smallLabel("Password"))
+        connCard.addView(smallLabel(t("PIN (৪ সংখ্যা)", "PIN (4 digits)")))
         passwordField = field(
-            t("শক্ত পাসওয়ার্ড", "Strong password"),
-            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-        )
+            "1234",
+            InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+        ).apply { textSize = 22f }
         connCard.addView(passwordField)
         profileNameField = field(t("ডিভাইসের নাম (যেমন: বাসার ফোন)", "Device name (e.g. Home phone)"))
         connCard.addView(profileNameField)
@@ -395,13 +440,18 @@ class MainActivity : Activity() {
         // Controller card
         val ctrlCard = card()
         controllerCard = ctrlCard
-        ctrlCard.addView(label(t("🎮 CONTROLLER — তোমার ফোনে", "🎮 CONTROLLER — your phone"), 17f, true))
-        ctrlCard.addView(
-            buttonRow(
-                rowButton(t("▶ Connect", "▶ Connect")) { connectController() },
-                rowButton(t("⏹ Disconnect", "⏹ Disconnect")) { disconnectController() }
-            )
-        )
+        ctrlCard.addView(label(t("🎮 অন্য ফোনে ঢুকুন", "🎮 Enter another phone"), 20f, true))
+        ctrlCard.addView(smallLabel(t("বাসার ফোনের কোড (৬ সংখ্যা)", "Home phone code (6 digits)")))
+        ctrlCodeField = field("123456", InputType.TYPE_CLASS_NUMBER).apply { textSize = 26f }
+        ctrlCard.addView(ctrlCodeField)
+        ctrlCard.addView(smallLabel(t("PIN (৪ সংখ্যা)", "PIN (4 digits)")))
+        ctrlPinField = field(
+            "1234",
+            InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+        ).apply { textSize = 26f }
+        ctrlCard.addView(ctrlPinField)
+        ctrlCard.addView(hugeButton(t("▶ Connect — কানেক্ট করুন", "▶ Connect")) { connectController() })
+        ctrlCard.addView(button(t("⏹ Disconnect — বন্ধ করুন", "⏹ Disconnect")) { disconnectController() })
 
         screenFrame = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -695,6 +745,8 @@ class MainActivity : Activity() {
         } catch (e: Exception) { /* ignore */ }
         codeField.setText(p.getString("code", ""))
         passwordField.setText(p.getString("password", ""))
+        if (::ctrlCodeField.isInitialized) ctrlCodeField.setText(p.getString("code", ""))
+        if (::ctrlPinField.isInitialized) ctrlPinField.setText(p.getString("password", ""))
         fpsField.setText(p.getInt("fps", 8).toString())
         qualityField.setText(p.getInt("quality", 55).toString())
         reconnectField.setText(p.getInt("reconnect_sec", 4).toString())
@@ -715,11 +767,11 @@ class MainActivity : Activity() {
         val password = passwordField.text.toString()
         when {
             code.length < 6 -> {
-                setStatus(t("Pairing code কমপক্ষে ৬ অক্ষরের দাও।", "Pairing code must be at least 6 characters."))
+                setStatus(t("কোড ৬ সংখ্যার দিন।", "Enter the 6-digit code."))
                 return false
             }
-            password.length < 8 -> {
-                setStatus(t("Password কমপক্ষে ৮ অক্ষরের দাও।", "Password must be at least 8 characters."))
+            password.length < 4 -> {
+                setStatus(t("PIN ৪ সংখ্যার দিন।", "Enter the 4-digit PIN."))
                 return false
             }
         }
@@ -794,6 +846,8 @@ class MainActivity : Activity() {
                 val profile = profiles.optJSONObject(name) ?: return@setItems
                 codeField.setText(profile.optString("code"))
                 passwordField.setText(profile.optString("password"))
+                if (::ctrlCodeField.isInitialized) ctrlCodeField.setText(profile.optString("code"))
+                if (::ctrlPinField.isInitialized) ctrlPinField.setText(profile.optString("password"))
                 profileNameField.setText(name)
                 saveSettings()
                 setStatus(t("ডিভাইস লোড হয়েছে: $name", "Device loaded: $name"))
@@ -844,6 +898,31 @@ class MainActivity : Activity() {
     // ------------------------------------------------------------------
     // Host
     // ------------------------------------------------------------------
+
+    /** Elderly-simple host: reuse saved 6-digit code + 4-digit PIN, or
+     *  generate them once. No typing needed on the host phone. */
+    private fun showEasyHost() {
+        val p = prefs()
+        var code = p.getString("code", "").orEmpty()
+        var pin = p.getString("password", "").orEmpty()
+        val random = java.security.SecureRandom()
+        if (!(code.length == 6 && code.all { it.isDigit() })) {
+            code = String.format(Locale.US, "%06d", random.nextInt(1000000))
+        }
+        if (!(pin.length == 4 && pin.all { it.isDigit() })) {
+            pin = String.format(Locale.US, "%04d", random.nextInt(10000))
+        }
+        codeField.setText(code)
+        passwordField.setText(pin)
+        if (::ctrlCodeField.isInitialized) ctrlCodeField.setText(code)
+        if (::ctrlPinField.isInitialized) ctrlPinField.setText(pin)
+        p.edit().putString("code", code).putString("password", pin).apply()
+        easyCodeView?.text = t("কোড: ", "Code: ") + code
+        easyPinView?.text = "PIN: " + pin
+        easyHostPanel?.visibility = View.VISIBLE
+        setStatus(t("কোড আর PIN অন্য ফোনে দিন, তারপর বড় ‘শুরু করুন’ বাটনে চাপ দিন।",
+            "Give the code and PIN to the other phone, then tap the big Start button."))
+    }
 
     private fun startHost() {
         if (!validateInputs()) return
@@ -982,34 +1061,53 @@ class MainActivity : Activity() {
     // ------------------------------------------------------------------
 
     private fun connectController() {
+        if (controllerConnecting || controllerSocket != null) {
+            setStatus(t("কানেক্ট হচ্ছে… একটু অপেক্ষা করুন।", "Connecting… please wait."))
+            return
+        }
+        // Big Controller fields are the source of truth for connecting.
+        if (::ctrlCodeField.isInitialized && ctrlCodeField.text.toString().isNotBlank()) {
+            codeField.setText(ctrlCodeField.text.toString().trim())
+        }
+        if (::ctrlPinField.isInitialized && ctrlPinField.text.toString().isNotBlank()) {
+            passwordField.setText(ctrlPinField.text.toString())
+        }
         if (!validateInputs()) return
         controllerWanted = true
+        controllerAuthFailed = false
         controllerAttempt = 0
         controlConfirmed = false
-        sessionStartMs = System.currentTimeMillis()
+        sessionStartMs = 0L
         addLog("Controller connecting")
         openControllerSocket()
     }
 
     private fun disconnectController() {
         controllerWanted = false
+        controllerAuthFailed = false
+        controllerConnecting = false
+        controllerReconnectScheduled = false
+        sessionStartMs = 0L
         controllerGeneration++
         hostPresent = false
         try { controllerSocket?.close(1000, "controller disconnected") } catch (e: Exception) { /* ignore */ }
         controllerSocket = null
-        setStatus(t("Controller disconnected.", "Controller disconnected."))
+        setStatus(t("কানেকশন বন্ধ করা হয়েছে।", "Disconnected."))
         addLog("Controller disconnected")
     }
 
     private fun openControllerSocket() {
-        if (!controllerWanted) return
+        if (!controllerWanted || controllerAuthFailed) return
+        if (controllerConnecting || controllerSocket != null) return
+        controllerConnecting = true
         val myGeneration = ++controllerGeneration
         val request = Request.Builder().url(HostService.SERVER_URL).build()
-        setStatus(t("Controller connecting…", "Controller connecting…"))
+        setStatus(t("কানেক্ট হচ্ছে…", "Connecting…"))
         controllerSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
                 if (myGeneration != controllerGeneration) return
-                controllerAttempt = 0
+                // Do NOT reset the attempt counter here: resetting before
+                // auth is what hammered the relay into rate-limiting.
                 ws.send(
                     JSONObject().put("type", "auth").put("role", "controller")
                         .put("code", codeField.text.toString().trim())
@@ -1047,12 +1145,16 @@ class MainActivity : Activity() {
 
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
                 if (myGeneration != controllerGeneration) return
+                controllerConnecting = false
+                if (controllerSocket === ws) controllerSocket = null
                 hostPresent = false
                 scheduleControllerReconnect()
             }
 
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
                 if (myGeneration != controllerGeneration) return
+                controllerConnecting = false
+                if (controllerSocket === ws) controllerSocket = null
                 hostPresent = false
                 scheduleControllerReconnect()
             }
@@ -1060,32 +1162,69 @@ class MainActivity : Activity() {
     }
 
     private fun scheduleControllerReconnect() {
-        if (!controllerWanted) return
+        if (!controllerWanted || controllerAuthFailed || controllerReconnectScheduled) return
+        controllerReconnectScheduled = true
         controllerAttempt++
         val base = (reconnectField.text.toString().toIntOrNull() ?: 4).coerceIn(2, 30)
         val delaySec = min(60L, base.toLong() shl min(controllerAttempt - 1, 4))
+        val scheduledGeneration = controllerGeneration
         runOnUiThread {
             setStatus(t(
-                "Connection lost. ${delaySec}s পরে auto-reconnect হবে… (attempt $controllerAttempt)",
-                "Connection lost. Auto-reconnect in ${delaySec}s… (attempt $controllerAttempt)"
+                "ইন্টারনেট কেটে গেছে। ${delaySec} সেকেন্ড পরে নিজে আবার কানেক্ট হবে…",
+                "Connection lost. Reconnecting automatically in ${delaySec}s…"
             ))
         }
-        mainHandler.postDelayed({ if (controllerWanted) openControllerSocket() }, delaySec * 1000L)
+        mainHandler.postDelayed({
+            controllerReconnectScheduled = false
+            if (controllerWanted && !controllerAuthFailed &&
+                scheduledGeneration == controllerGeneration
+            ) openControllerSocket()
+        }, delaySec * 1000L)
     }
 
     private fun handleControllerMessage(json: JSONObject) {
         when (json.optString("type")) {
-            "auth_ok" -> setStatus(t("Controller connected. Host-এর স্ক্রিন আসার অপেক্ষা…",
-                "Controller connected. Waiting for host screen…"))
+            "auth_ok" -> {
+                controllerConnecting = false
+                controllerAttempt = 0
+                if (sessionStartMs == 0L) sessionStartMs = System.currentTimeMillis()
+                setStatus(t("কানেক্ট হয়েছে ✅ বাসার ফোনের স্ক্রিন আসছে…",
+                    "Connected ✅ Waiting for the home phone screen…"))
+            }
             "peer" -> {
                 hostPresent = json.optBoolean("present", false)
                 setStatus(
-                    if (hostPresent) t("Host online. Live screen আসছে।", "Host online. Live screen incoming.")
-                    else t("Host offline. Auto-reconnect চলবে।", "Host offline. Auto-reconnect is on.")
+                    if (hostPresent) t("বাসার ফোন কানেক্ট আছে ✅ স্ক্রিন দেখা যাচ্ছে।", "Home phone connected ✅")
+                    else t("বাসার ফোন এখনো চালু হয়নি। ওই ফোনে ‘শুরু করুন’ চাপতে বলুন।",
+                        "Home phone not started yet. Ask them to tap Start.")
                 )
                 addLog(if (hostPresent) "Host online" else "Host offline")
             }
-            "error" -> setStatus(t("কানেকশন সমস্যা: ", "Connection problem: ") + json.optString("message", "error"))
+            "error" -> {
+                // Auth/role errors: STOP the reconnect loop and wait for the
+                // user. Retrying wrong credentials is what caused the
+                // 'Too many failed attempts' lockout.
+                controllerAuthFailed = true
+                controllerWanted = false
+                controllerConnecting = false
+                sessionStartMs = 0L
+                val msg = when (json.optString("code")) {
+                    "wrong_pin", "invalid" -> t(
+                        "কোড বা PIN ভুল, আবার দেখে দিন। বাসার ফোনে দেখানো কোড আর PIN হুবহু বসান।",
+                        "Wrong code or PIN. Copy them exactly from the home phone.")
+                    "rate_limited" -> t(
+                        "অনেকবার ভুল PIN দেওয়া হয়েছে। একটু অপেক্ষা করে সঠিক PIN দিন।",
+                        "Too many wrong PINs. Wait a bit, then enter the correct PIN.")
+                    "role_taken" -> t(
+                        "এই কোডে অন্য ফোন ইতিমধ্যে কানেক্ট আছে। আগের ফোনে Disconnect করে আবার চেষ্টা করুন।",
+                        "Another phone is already connected with this code.")
+                    else -> json.optString("message", t("কানেকশন সমস্যা।", "Connection problem."))
+                }
+                setStatus(msg)
+                addLog("Controller auth error: " + json.optString("code"))
+                try { controllerSocket?.close(1000, "auth error") } catch (e: Exception) { /* ignore */ }
+                controllerSocket = null
+            }
             "pong" -> latencyMs = System.currentTimeMillis() - json.optLong("t")
             "info" -> showDeviceInfo(json)
             "app_list" -> showAppList(json.optJSONArray("apps"))

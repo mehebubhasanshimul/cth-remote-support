@@ -24,11 +24,11 @@ const { WebSocketServer, WebSocket } = require('ws');
 const PORT = process.env.PORT || 8080;
 const MAX_PAYLOAD = 2 * 1024 * 1024; // 2 MB per frame/message
 const AUTH_TIMEOUT_MS = 10000;
-const MAX_AUTH_FAILURES_PER_IP = 20;
-const AUTH_FAILURE_WINDOW_MS = 10 * 60 * 1000;
+const MAX_AUTH_FAILURES_PER_CODE_IP = 30;
+const AUTH_FAILURE_WINDOW_MS = 5 * 60 * 1000;
 
 const rooms = new Map(); // code -> { passwordHash, host, controller }
-const authFailures = new Map(); // ip -> { count, firstAt }
+const authFailures = new Map(); // `${code}|${ip}` -> { count, firstAt } (wrong PIN only)
 
 function hashPassword(password) {
   return crypto.createHash('sha256').update(String(password), 'utf8').digest('hex');
@@ -54,24 +54,35 @@ function notifyPeer(room, role) {
   sendJson(peer, { type: 'peer', present: Boolean(me) });
 }
 
-function recordAuthFailure(ip) {
-  const now = Date.now();
-  const entry = authFailures.get(ip);
-  if (!entry || now - entry.firstAt > AUTH_FAILURE_WINDOW_MS) {
-    authFailures.set(ip, { count: 1, firstAt: now });
-  } else {
-    entry.count += 1;
-  }
+function failureKey(code, ip) {
+  return `${code}|${ip}`;
 }
 
-function tooManyAuthFailures(ip) {
-  const entry = authFailures.get(ip);
+function recordAuthFailure(code, ip) {
+  const key = failureKey(code, ip);
+  const now = Date.now();
+  const entry = authFailures.get(key);
+  if (!entry || now - entry.firstAt > AUTH_FAILURE_WINDOW_MS) {
+    authFailures.set(key, { count: 1, firstAt: now });
+    return 1;
+  }
+  entry.count += 1;
+  return entry.count;
+}
+
+function tooManyAuthFailures(code, ip) {
+  const key = failureKey(code, ip);
+  const entry = authFailures.get(key);
   if (!entry) return false;
   if (Date.now() - entry.firstAt > AUTH_FAILURE_WINDOW_MS) {
-    authFailures.delete(ip);
+    authFailures.delete(key);
     return false;
   }
-  return entry.count >= MAX_AUTH_FAILURES_PER_IP;
+  return entry.count >= MAX_AUTH_FAILURES_PER_CODE_IP;
+}
+
+function clearAuthFailures(code, ip) {
+  authFailures.delete(failureKey(code, ip));
 }
 
 const server = http.createServer((req, res) => {
@@ -114,34 +125,60 @@ wss.on('connection', (ws, req) => {
         return;
       }
       if (msg.type !== 'auth') return;
-      if (tooManyAuthFailures(ip)) {
-        sendJson(ws, { type: 'error', message: 'Too many failed attempts. Try later.' });
-        ws.close(4003, 'rate limited');
-        return;
-      }
       const role = msg.role;
       const code = String(msg.code || '').trim();
       const password = String(msg.password || '');
-      if ((role !== 'host' && role !== 'controller') || code.length < 6 || password.length < 8) {
-        recordAuthFailure(ip);
-        sendJson(ws, { type: 'error', message: 'Invalid pairing code or password.' });
+      // Easy mode uses a 6-digit code + 4-digit PIN. Longer old
+      // codes/passwords still work. Malformed input is NOT counted as a
+      // failed attempt.
+      if ((role !== 'host' && role !== 'controller') || code.length < 6 || password.length < 4) {
+        sendJson(ws, {
+          type: 'error',
+          code: 'invalid',
+          message: 'কোড বা PIN ঠিকমতো দেওয়া হয়নি।',
+        });
         ws.close(4002, 'invalid auth');
         return;
       }
 
       let room = rooms.get(code);
       if (!room) {
+        // First peer sets the room PIN. The room (and its PIN) is deleted
+        // as soon as both peers disconnect, so the next session starts fresh.
         room = { passwordHash: hashPassword(password), host: null, controller: null };
         rooms.set(code, room);
       } else if (!safeEqual(room.passwordHash, hashPassword(password))) {
-        recordAuthFailure(ip);
-        sendJson(ws, { type: 'error', message: 'Wrong password for this pairing code.' });
-        ws.close(4002, 'wrong password');
+        // Only wrong-PIN failures count, per code+IP. A correct PIN is
+        // never locked out: it is checked before the limit and clears it.
+        if (tooManyAuthFailures(code, ip)) {
+          sendJson(ws, {
+            type: 'error',
+            code: 'rate_limited',
+            message: 'অনেকবার ভুল PIN দেওয়া হয়েছে। একটু অপেক্ষা করে সঠিক PIN দিন।',
+          });
+          ws.close(4003, 'rate limited');
+          return;
+        }
+        recordAuthFailure(code, ip);
+        sendJson(ws, {
+          type: 'error',
+          code: 'wrong_pin',
+          message: 'কোড বা PIN ভুল, আবার দেখে দিন।',
+        });
+        ws.close(4002, 'wrong pin');
         return;
       }
+      clearAuthFailures(code, ip);
 
       if (room[role] && room[role].readyState === WebSocket.OPEN) {
-        sendJson(ws, { type: 'error', message: `A ${role} is already connected with this code.` });
+        // Not a failed attempt: the other phone is simply already in.
+        sendJson(ws, {
+          type: 'error',
+          code: 'role_taken',
+          message: role === 'host'
+            ? 'এই কোডে অন্য ফোন ইতিমধ্যে Host হয়ে আছে। আগের ফোনে Stop করে আবার চেষ্টা করুন।'
+            : 'এই কোডে অন্য ফোন ইতিমধ্যে কানেক্ট আছে। আগের ফোনে Disconnect করে আবার চেষ্টা করুন।',
+        });
         ws.close(4004, 'role taken');
         return;
       }

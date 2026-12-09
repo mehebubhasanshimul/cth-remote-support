@@ -119,14 +119,56 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     // Wrong password rejected
     const bad = await connect('controller', 'TESTCODE1', 'wrongpassword');
     const err = await bad.waitFor((m) => m.type === 'error');
-    check('wrong password rejected', /Wrong password/.test(err.message));
+    check('wrong PIN rejected with code', err.code === 'wrong_pin');
     bad.close();
 
     // Duplicate host rejected
     const dup = await connect('host', 'TESTCODE1', 'password123');
     const dupErr = await dup.waitFor((m) => m.type === 'error');
-    check('duplicate host rejected', /already connected/.test(dupErr.message));
+    check('duplicate host rejected with code', dupErr.code === 'role_taken');
     dup.close();
+
+    // Easy mode: 6-digit code + 4-digit PIN
+    const easyHost = await connect('host', '965960', '1234');
+    check('4-digit PIN host auth_ok', (await easyHost.waitFor((m) => m.type === 'auth_ok')).role === 'host');
+    easyHost.close();
+    await sleep(300);
+
+    // Room PIN resets when the room empties: a different PIN now works.
+    const resetHost = await connect('host', '965960', '9876');
+    check('room PIN resets after room empties',
+      (await resetHost.waitFor((m) => m.type === 'auth_ok')).role === 'host');
+
+    // Many wrong PINs must not lock out the correct PIN (same IP/code),
+    // and duplicate-role errors must not count as failures.
+    for (let i = 0; i < 35; i += 1) {
+      const wrong = await connect('controller', '965960', '0000');
+      await wrong.waitFor((m) => m.type === 'error');
+      wrong.close();
+    }
+    const dup2 = await connect('host', '965960', '9876');
+    check('duplicate host still role_taken after wrong PINs',
+      (await dup2.waitFor((m) => m.type === 'error')).code === 'role_taken');
+    dup2.close();
+    const easyCtrl = await connect('controller', '965960', '9876');
+    check('correct PIN works after many wrong attempts',
+      (await easyCtrl.waitFor((m) => m.type === 'auth_ok')).role === 'controller');
+    easyCtrl.close();
+    resetHost.close();
+    await sleep(300);
+
+    // Malformed auth is not counted as a failed attempt.
+    for (let i = 0; i < 35; i += 1) {
+      const invalid = await connect('controller', '123', '12');
+      const invalidErr = await invalid.waitFor((m) => m.type === 'error');
+      if (invalidErr.code !== 'invalid') throw new Error('expected invalid code');
+      invalid.close();
+    }
+    const afterInvalid = await connect('host', '111222', '1234');
+    check('invalid attempts do not rate-limit',
+      (await afterInvalid.waitFor((m) => m.type === 'auth_ok')).role === 'host');
+    afterInvalid.close();
+
 
     host.close();
     ctrl.close();

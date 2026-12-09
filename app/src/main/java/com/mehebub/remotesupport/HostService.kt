@@ -76,6 +76,9 @@ class HostService : Service() {
     @Volatile private var running = false
     @Volatile private var controllerPresent = false
     @Volatile private var webSocket: WebSocket? = null
+    @Volatile private var connecting = false
+    @Volatile private var authFailed = false
+    private var reconnectScheduled = false
     private var reconnectAttempt = 0
     private var generation = 0
     private var sessionStartMs = 0L
@@ -166,7 +169,7 @@ class HostService : Service() {
         keepAwake = intent?.getBooleanExtra(EXTRA_KEEP_AWAKE, prefs.getBoolean("keep_awake", true))
             ?: prefs.getBoolean("keep_awake", true)
 
-        if (pairingCode.length < 6 || password.length < 8) {
+        if (pairingCode.length < 6 || password.length < 4) {
             notifyConsentNeeded()
             stopSelf()
             return START_NOT_STICKY
@@ -181,6 +184,9 @@ class HostService : Service() {
 
         running = true
         isRunning = true
+        authFailed = false
+        connecting = false
+        reconnectScheduled = false
         if (sessionStartMs == 0L) sessionStartMs = System.currentTimeMillis()
         reconnectAttempt = 0
         // Fresh socket with current credentials (also after consent grant).
@@ -324,7 +330,9 @@ class HostService : Service() {
     // ------------------------------------------------------------------
 
     private fun connect() {
-        if (!running) return
+        if (!running || authFailed) return
+        if (connecting || webSocket != null) return
+        connecting = true
         val myGeneration = ++generation
         val request = try {
             Request.Builder().url(serverUrl).build()
@@ -335,7 +343,7 @@ class HostService : Service() {
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
                 if (myGeneration != generation) return
-                reconnectAttempt = 0
+                // Attempt counter resets only on auth_ok, never before auth.
                 ws.send(
                     JSONObject().put("type", "auth").put("role", "host")
                         .put("code", pairingCode).put("password", password).toString()
@@ -349,12 +357,16 @@ class HostService : Service() {
 
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
                 if (myGeneration != generation) return
+                connecting = false
+                if (webSocket === ws) webSocket = null
                 controllerPresent = false
                 scheduleReconnect()
             }
 
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
                 if (myGeneration != generation) return
+                connecting = false
+                if (webSocket === ws) webSocket = null
                 controllerPresent = false
                 scheduleReconnect()
             }
@@ -362,11 +374,16 @@ class HostService : Service() {
     }
 
     private fun scheduleReconnect() {
-        if (!running) return
+        if (!running || authFailed || reconnectScheduled) return
+        reconnectScheduled = true
         reconnectAttempt++
         val delaySec = min(60L, reconnectBaseSec.toLong() shl min(reconnectAttempt - 1, 4))
-        setStatus("Connection lost. Reconnecting in ${delaySec}s… (attempt $reconnectAttempt)")
-        mainHandler.postDelayed({ if (running) connect() }, delaySec * 1000L)
+        val scheduledGeneration = generation
+        setStatus("ইন্টারনেট কেটে গেছে। ${delaySec} সেকেন্ড পরে নিজে আবার কানেক্ট হবে…")
+        mainHandler.postDelayed({
+            reconnectScheduled = false
+            if (running && !authFailed && scheduledGeneration == generation) connect()
+        }, delaySec * 1000L)
     }
 
     private fun sendJson(json: JSONObject) {
@@ -377,6 +394,8 @@ class HostService : Service() {
         val json = try { JSONObject(text) } catch (e: Exception) { return }
         when (json.optString("type")) {
             "auth_ok" -> {
+                connecting = false
+                reconnectAttempt = 0
                 setStatus(
                     when {
                         projection == null -> "Host online. Tap notification to grant screen sharing consent."
@@ -394,7 +413,24 @@ class HostService : Service() {
                 )
                 if (controllerPresent) { sendDeviceInfo(); if (projection == null) sendScreenConsentAck() }
             }
-            "error" -> setStatus("Connection problem: " + json.optString("message", "error"))
+            "error" -> {
+                // Stop retrying wrong credentials; wait for the user to
+                // fix the code/PIN and tap Start again.
+                authFailed = true
+                connecting = false
+                val msg = when (json.optString("code")) {
+                    "wrong_pin", "invalid" ->
+                        "কোড বা PIN ভুল, আবার দেখে দিন। দুই ফোনে একই কোড আর PIN থাকতে হবে।"
+                    "rate_limited" ->
+                        "অনেকবার ভুল PIN দেওয়া হয়েছে। একটু অপেক্ষা করে সঠিক PIN দিন।"
+                    "role_taken" ->
+                        "এই কোডে অন্য ফোন ইতিমধ্যে Host হয়ে আছে। আগের ফোনে Stop করে আবার চেষ্টা করুন।"
+                    else -> json.optString("message", "কানেকশন সমস্যা।")
+                }
+                setStatus(msg)
+                try { webSocket?.close(1000, "auth error") } catch (e: Exception) { /* ignore */ }
+                webSocket = null
+            }
             "control" -> handleControl(json)
             "ping" -> sendJson(JSONObject().put("type", "pong").put("t", json.optLong("t")))
             "chat" -> {
