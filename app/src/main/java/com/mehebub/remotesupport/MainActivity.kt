@@ -284,7 +284,7 @@ class MainActivity : Activity() {
         val connCard = card()
         connCard.addView(label(t("🔗 কানেকশন ও সেভ করা ডিভাইস", "🔗 Connection & Saved Devices"), 17f, true))
         connCard.addView(smallLabel("Relay server URL (wss://…)"))
-        serverField = field("wss://your-relay.onrender.com")
+        serverField = field("wss://cth-remote-support-relay.onrender.com")
         connCard.addView(serverField)
         connCard.addView(smallLabel(t("Pairing code", "Pairing code")))
         codeField = field("e.g. HOME1234")
@@ -574,7 +574,7 @@ class MainActivity : Activity() {
 
     private fun loadSettings() {
         val p = prefs()
-        serverField.setText(p.getString("server", "wss://"))
+        serverField.setText(p.getString("server", "wss://cth-remote-support-relay.onrender.com"))
         codeField.setText(p.getString("code", ""))
         passwordField.setText(p.getString("password", ""))
         fpsField.setText(p.getInt("fps", 8).toString())

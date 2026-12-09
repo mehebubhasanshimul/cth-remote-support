@@ -59,7 +59,7 @@ Developer: **MEHEBUB HASAN SHIMUL**
 
 ### ১) Relay server (একবার)
 Render-এ **New → Blueprint** দিয়ে এই repo সিলেক্ট করো (`render.yaml`)।
-Deploy শেষে URL পাবে; অ্যাপে বসাবে `wss://…onrender.com`।
+Relay server live: `wss://cth-remote-support-relay.onrender.com` — অ্যাপে default হিসেবে বসানো আছে।
 Free plan-এ প্রথম কানেকশনে ৩০–৬০ সেকেন্ড লাগতে পারে; অ্যাপ auto-reconnect করে।
 
 ### ২) APK বানানো
