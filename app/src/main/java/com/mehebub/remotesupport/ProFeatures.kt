@@ -10,7 +10,7 @@ import android.view.MotionEvent
 import android.view.View
 
 /**
- * v3.1.0 pro helpers (framework only, no AndroidX):
+ * v3.2.0 pro helpers (framework only, no AndroidX):
  * - AnnotationView: local drawing overlay on the controller screen.
  *   Strokes stay on this phone; they are never sent to the host.
  * - BarGraphView: tiny latency/FPS bar graph for the pro dashboard.

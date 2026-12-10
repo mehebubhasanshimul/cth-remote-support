@@ -101,6 +101,22 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     ctrl.send(JSON.stringify({ type: 'file_chunk', id: 'f1', seq: 0, data: 'YWJj' }));
     check('file_chunk controller->host', (await host.waitFor((m) => m.type === 'file_chunk')).seq === 0);
 
+    // v3.2.0: clipboard host -> controller, feedback controller -> host
+    host.send(JSON.stringify({ type: 'clipboard', text: 'copied text' }));
+    check('clipboard relayed host->controller',
+      (await ctrl.waitFor((m) => m.type === 'clipboard')).text === 'copied text');
+    ctrl.send(JSON.stringify({ type: 'feedback', rtt: 321 }));
+    check('feedback relayed controller->host',
+      (await host.waitFor((m) => m.type === 'feedback')).rtt === 321);
+    // Clipboard from controller must be blocked (wrong direction)
+    let clipLeaked = false;
+    host.once('message', (d, isBinary) => {
+      if (!isBinary && JSON.parse(d.toString()).type === 'clipboard') clipLeaked = true;
+    });
+    ctrl.send(JSON.stringify({ type: 'clipboard', text: 'nope' }));
+    await sleep(250);
+    check('controller clipboard type blocked', !clipLeaked);
+
     // Notification host -> controller
     host.send(JSON.stringify({ type: 'notification', app: 'WhatsApp', title: 'Hi', text: 'msg', time: 1 }));
     check('notification relayed host->controller',
@@ -200,6 +216,18 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       dropped = health.droppedFrames || 0;
     }
     check('slow consumer frames dropped (backpressure)', dropped > 0);
+
+    // v3.2.0 health: version/uptime/peers reported for wake checks.
+    const health2 = await new Promise((resolve) => {
+      require('http').get(`http://127.0.0.1:${PORT}/health`, (res) => {
+        let body = '';
+        res.on('data', (c) => { body += c; });
+        res.on('end', () => resolve(JSON.parse(body)));
+      }).on('error', () => resolve({}));
+    });
+    check('health reports version 3.2.0', health2.version === '3.2.0');
+    check('health reports uptimeSec', typeof health2.uptimeSec === 'number');
+    check('health reports peers', typeof health2.peers === 'number');
     slowCtrl._socket.resume();
     slowHost.close();
     slowCtrl.close();

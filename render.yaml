@@ -1,3 +1,5 @@
+# Free plan sleeps after ~15 min idle; first request cold-starts
+# in 30-60s. App wakes it patiently (see README). No abusive keep-alive.
 services:
   - type: web
     name: cth-remote-support-relay

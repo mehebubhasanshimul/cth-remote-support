@@ -3,13 +3,16 @@ package com.mehebub.remotesupport
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.graphics.Path
+import android.os.Bundle
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
 
 /**
  * Performs tap / swipe / global actions requested by the paired controller.
  * This only works after the phone owner manually enables this service in
- * Android Settings > Accessibility. It cannot read window content
- * (canRetrieveWindowContent=false) and does no keylogging.
+ * Android Settings > Accessibility. Window content access is used ONLY to
+ * find the focused text field for controller-sent typing; it never reads,
+ * logs or transmits content and does no keylogging.
  */
 class RemoteAccessibilityService : AccessibilityService() {
 
@@ -58,7 +61,8 @@ class RemoteAccessibilityService : AccessibilityService() {
         dispatch(path, 650L)
     }
 
-    fun globalAction(name: String) {
+    /** Returns false when Android blocks/does not support the action. */
+    fun globalAction(name: String): Boolean {
         val action = when (name) {
             "back" -> GLOBAL_ACTION_BACK
             "home" -> GLOBAL_ACTION_HOME
@@ -67,11 +71,38 @@ class RemoteAccessibilityService : AccessibilityService() {
             "quick_settings" -> GLOBAL_ACTION_QUICK_SETTINGS
             "power" -> GLOBAL_ACTION_POWER_DIALOG
             // Lock screen needs API 28+; older devices simply ignore it.
-            "lock" -> if (android.os.Build.VERSION.SDK_INT >= 28) GLOBAL_ACTION_LOCK_SCREEN else return
-            else -> return
+            "lock" -> if (android.os.Build.VERSION.SDK_INT >= 28) GLOBAL_ACTION_LOCK_SCREEN else return false
+            else -> return false
         }
-        performGlobalAction(action)
+        return try { performGlobalAction(action) } catch (e: Exception) { false }
     }
+
+    /**
+     * Type [text] into the focused editable field: ACTION_SET_TEXT first,
+     * then ACTION_PASTE (caller puts text on clipboard first). True only
+     * if Android accepted one; caller then falls back honestly.
+     */
+    fun typeText(text: String): Boolean {
+        if (text.isEmpty()) return false
+        var node: AccessibilityNodeInfo? = null
+        return try {
+            val root = rootInActiveWindow ?: return false
+            node = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
+            if (!node.isEditable) return false
+            val args = Bundle().apply {
+                putCharSequence(
+                    AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text
+                )
+            }
+            if (node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) true
+            else node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+        } catch (e: Exception) {
+            false
+        } finally {
+            try { node?.recycle() } catch (e: Exception) { /* ignore */ }
+        }
+    }
+
 
     private fun dispatch(path: Path, durationMs: Long) {
         val gesture = GestureDescription.Builder()

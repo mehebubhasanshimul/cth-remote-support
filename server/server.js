@@ -32,7 +32,8 @@ const AUTH_FAILURE_WINDOW_MS = 5 * 60 * 1000;
 // the host produces them, drop screen frames instead of queueing seconds
 // of stale video (that queue was the multi-second latency users saw).
 const MAX_BUFFERED_BYTES =
-  parseInt(process.env.MAX_BUFFERED_BYTES || '', 10) || 512 * 1024;
+  parseInt(process.env.MAX_BUFFERED_BYTES || '', 10) || 128 * 1024;
+const STARTED_AT = Date.now();
 let droppedFrames = 0;
 
 const rooms = new Map(); // code -> { passwordHash, host, controller }
@@ -96,14 +97,21 @@ function clearAuthFailures(code, ip) {
 const server = http.createServer((req, res) => {
   if (req.url === '/health' || req.url === '/') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, rooms: rooms.size, droppedFrames }));
+    let peers = 0;
+    for (const room of rooms.values()) peers += (room.host ? 1 : 0) + (room.controller ? 1 : 0);
+    res.end(JSON.stringify({
+      ok: true, version: '3.2.0', rooms: rooms.size, peers, droppedFrames,
+      uptimeSec: Math.floor((Date.now() - STARTED_AT) / 1000),
+    }));
     return;
   }
   res.writeHead(404, { 'Content-Type': 'text/plain' });
   res.end('not found');
 });
 
-const wss = new WebSocketServer({ server, maxPayload: MAX_PAYLOAD });
+// perMessageDeflate OFF: JPEG frames are already compressed; deflate only
+// adds CPU + latency and can batch frames behind each other.
+const wss = new WebSocketServer({ server, maxPayload: MAX_PAYLOAD, perMessageDeflate: false });
 
 wss.on('connection', (ws, req) => {
   // Small control/ping messages must not wait behind Nagle batching.
@@ -230,8 +238,8 @@ wss.on('connection', (ws, req) => {
     }
     const allowed =
       ws.role === 'controller'
-        ? ['control', 'chat', 'file_offer', 'file_accept', 'file_reject', 'file_chunk', 'ping']
-        : ['info', 'chat', 'file_offer', 'file_accept', 'file_reject', 'file_chunk', 'pong', 'app_list', 'ack', 'notification'];
+        ? ['control', 'chat', 'file_offer', 'file_accept', 'file_reject', 'file_chunk', 'ping', 'feedback']
+        : ['info', 'chat', 'file_offer', 'file_accept', 'file_reject', 'file_chunk', 'pong', 'app_list', 'ack', 'notification', 'clipboard'];
     if (allowed.includes(msg.type)) peer.send(JSON.stringify(msg));
   });
 

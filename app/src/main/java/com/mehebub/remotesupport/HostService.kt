@@ -22,6 +22,8 @@ import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkRequest
 import android.net.NetworkCapabilities
 import android.os.BatteryManager
 import android.os.Build
@@ -43,6 +45,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.Buffer
 import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
@@ -53,7 +56,7 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Host mode foreground service (v3.1.0 Pro).
+ * Host mode foreground service (v3.2.0 Pro).
  *
  * Consent boundaries (unchanged from v1):
  * - Screen capture only starts from the explicit Android MediaProjection
@@ -70,8 +73,18 @@ import kotlin.math.min
 class HostService : Service() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    // v3.2.0: 70s connect timeout — Render free tier cold-start takes
+    // 30-60s; the old 10s default failed every wake-up attempt and looked
+    // like constant disconnects. WS ping every 10s detects dead peers.
     private val client = OkHttpClient.Builder()
         .pingInterval(10, TimeUnit.SECONDS)
+        .connectTimeout(70, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .build()
+    private val wakeClient = OkHttpClient.Builder()
+        .connectTimeout(70, TimeUnit.SECONDS)
+        .readTimeout(70, TimeUnit.SECONDS)
         .build()
 
     @Volatile private var running = false
@@ -85,13 +98,23 @@ class HostService : Service() {
     private var reconnectAttempt = 0
     private var generation = 0
     private var sessionStartMs = 0L
+    @Volatile private var lastAuthOkMs = 0L
+    @Volatile private var wakingServer = false
+    @Volatile private var feedbackRttMs = -1L
+    @Volatile private var droppedFrames = 0L
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var captureWidth = 0
+    private var captureHeight = 0
+    private var screenDensity = 0
+    private var reusableBitmap: Bitmap? = null
+    private val jpegOut = ByteArrayOutputStream()
 
     private var serverUrl = ""
     private var pairingCode = ""
     private var password = ""
-    @Volatile private var fps = 10
-    @Volatile private var jpegQuality = 45
-    @Volatile private var maxWidth = 720
+    @Volatile private var fps = 8
+    @Volatile private var jpegQuality = 38
+    @Volatile private var maxWidth = 640
     private var reconnectBaseSec = 1
     private var keepAwake = true
 
@@ -137,6 +160,36 @@ class HostService : Service() {
         super.onCreate()
         createNotificationChannel()
         instance = this
+        registerNetworkCallback()
+    }
+
+    /** Net back / Wi-Fi<->mobile switch: reconnect NOW, don't wait out
+     *  the backoff timer (a top cause of "net cut" complaints). */
+    private fun registerNetworkCallback() {
+        try {
+            val cm = getSystemService(ConnectivityManager::class.java)
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    if (!running || authFailed) return
+                    mainHandler.post {
+                        if (running && !authFailed && webSocket == null) {
+                            cancelPendingReconnect()
+                            reconnectAttempt = 0
+                            connect()
+                        }
+                    }
+                }
+                override fun onLost(network: Network) {
+                    if (running) setStatus("ইন্টারনেট কেটে গেছে। নেট ফিরলেই নিজে কানেক্ট হবে…")
+                }
+            }
+            networkCallback = callback
+            cm.registerNetworkCallback(
+                NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build(), callback
+            )
+        } catch (e: Exception) { /* reconnect timer still covers it */ }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -168,11 +221,11 @@ class HostService : Service() {
         password = intent?.getStringExtra(EXTRA_PASSWORD)
             ?: prefs.getString("password", "").orEmpty()
         fps = (intent?.getIntExtra(EXTRA_FPS, -1)?.takeIf { it > 0 }
-            ?: prefs.getInt("fps", 10)).coerceIn(1, 20)
+            ?: prefs.getInt("fps", 8)).coerceIn(1, 20)
         jpegQuality = (intent?.getIntExtra(EXTRA_QUALITY, -1)?.takeIf { it > 0 }
-            ?: prefs.getInt("quality", 45)).coerceIn(20, 90)
+            ?: prefs.getInt("quality", 38)).coerceIn(20, 90)
         maxWidth = (intent?.getIntExtra(EXTRA_MAX_WIDTH, -1)?.takeIf { it > 0 }
-            ?: prefs.getInt("max_width", 720)).coerceIn(360, 1280)
+            ?: prefs.getInt("max_width", 640)).coerceIn(360, 1280)
         reconnectBaseSec = (intent?.getIntExtra(EXTRA_RECONNECT_SEC, -1)?.takeIf { it > 0 }
             ?: prefs.getInt("reconnect_sec", 1)).coerceIn(1, 30)
         keepAwake = intent?.getBooleanExtra(EXTRA_KEEP_AWAKE, prefs.getBoolean("keep_awake", true))
@@ -195,6 +248,7 @@ class HostService : Service() {
         isRunning = true
         authFailed = false
         connecting = false
+        wakingServer = false
         cancelPendingReconnect()
         if (sessionStartMs == 0L) sessionStartMs = System.currentTimeMillis()
         reconnectAttempt = 0
@@ -235,6 +289,13 @@ class HostService : Service() {
     }
 
     override fun onDestroy() {
+        try {
+            networkCallback?.let {
+                getSystemService(ConnectivityManager::class.java)
+                    .unregisterNetworkCallback(it)
+            }
+        } catch (e: Exception) { /* ignore */ }
+        networkCallback = null
         if (instance === this) instance = null
         stopEverything()
         super.onDestroy()
@@ -249,9 +310,16 @@ class HostService : Service() {
         val metrics = DisplayMetrics()
         @Suppress("DEPRECATION")
         windowManager.defaultDisplay.getRealMetrics(metrics)
-        val width = metrics.widthPixels
-        val height = metrics.heightPixels
+        val fullW = metrics.widthPixels
+        val fullH = metrics.heightPixels
         val density = metrics.densityDpi
+        screenDensity = density
+        // v3.2.0: capture DIRECTLY at stream size. Capturing 1080x2400 then
+        // scaling every frame in software was the biggest delay/heat cause.
+        val width = min(fullW, maxWidth)
+        val height = max(2, fullH * width / fullW)
+        captureWidth = width
+        captureHeight = height
 
         val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
         imageReader = reader
@@ -266,27 +334,33 @@ class HostService : Service() {
             while (running || projection != null) {
                 var image: Image? = null
                 try {
-                    image = reader.acquireLatestImage()
+                    image = imageReader?.acquireLatestImage()
                     val now = System.currentTimeMillis()
                     // Backpressure: never queue stale frames behind a slow
                     // network — drop them so the controller sees "now",
                     // not seconds-old video. Queue pressure also lowers
                     // effective FPS/quality until it drains.
                     val queued = webSocket?.queueSize() ?: 0L
-                    val effectiveFps = if (queued > 128 * 1024L) max(3, fps / 2) else fps
+                    // Tight queue = low delay. 256KB queued on a 1Mbps
+                    // uplink is ~2s of stale video; 48KB is ~0.4s.
+                    val congested = queued > 32 * 1024L || feedbackRttMs > 600L
+                    val effectiveFps = if (congested) max(3, fps / 2) else fps
                     val effectiveQuality =
-                        if (queued > 128 * 1024L) max(25, jpegQuality - 15) else jpegQuality
+                        if (congested) max(25, jpegQuality - 13) else jpegQuality
                     val frameIntervalMs = (1000L / effectiveFps).coerceAtLeast(50L)
                     if (image != null && controllerPresent && webSocket != null &&
-                        queued <= 256 * 1024L && now - lastSent >= frameIntervalMs
+                        now - lastSent >= frameIntervalMs
                     ) {
-                        val jpeg = imageToJpeg(image, effectiveQuality)
-                        if (jpeg != null && queued + jpeg.size <= 512 * 1024L) {
-                            val framed = ByteArray(jpeg.size + 1)
-                            framed[0] = FRAME_SCREEN
-                            System.arraycopy(jpeg, 0, framed, 1, jpeg.size)
-                            webSocket?.send(ByteString.of(*framed))
-                            lastSent = now
+                        if (queued > 48 * 1024L) {
+                            droppedFrames++ // latest-frame-only: skip, never queue
+                        } else {
+                            val jpeg = imageToJpeg(image, effectiveQuality)
+                            if (jpeg != null && queued + jpeg.size <= 128 * 1024L) {
+                                val framed = Buffer().writeByte(FRAME_SCREEN.toInt())
+                                    .write(jpeg).readByteString()
+                                if (webSocket?.send(framed) == true) lastSent = now
+                                else droppedFrames++
+                            } else droppedFrames++
                         }
                     }
                 } catch (e: Exception) {
@@ -311,21 +385,50 @@ class HostService : Service() {
         val rowStride = plane.rowStride
         val rowPadding = rowStride - pixelStride * image.width
         val paddedWidth = image.width + rowPadding / pixelStride
-        var bitmap = Bitmap.createBitmap(paddedWidth, image.height, Bitmap.Config.ARGB_8888)
+        // Reuse one bitmap + output stream: per-frame allocation caused
+        // GC pauses that showed up as screen stutter.
+        var bitmap = reusableBitmap
+        if (bitmap == null || bitmap.width != paddedWidth || bitmap.height != image.height) {
+            bitmap?.recycle()
+            bitmap = Bitmap.createBitmap(paddedWidth, image.height, Bitmap.Config.ARGB_8888)
+            reusableBitmap = bitmap
+        }
         bitmap.copyPixelsFromBuffer(buffer)
+        var toCompress = bitmap
         if (rowPadding != 0) {
-            val cropped = Bitmap.createBitmap(bitmap, 0, 0, image.width, image.height)
-            bitmap.recycle(); bitmap = cropped
+            toCompress = Bitmap.createBitmap(bitmap, 0, 0, image.width, image.height)
         }
-        if (bitmap.width > maxWidth) {
-            val scaledHeight = max(1, bitmap.height * maxWidth / bitmap.width)
-            val scaled = Bitmap.createScaledBitmap(bitmap, maxWidth, scaledHeight, true)
-            bitmap.recycle(); bitmap = scaled
+        if (toCompress.width > maxWidth) {
+            val scaledHeight = max(1, toCompress.height * maxWidth / toCompress.width)
+            val scaled = Bitmap.createScaledBitmap(toCompress, maxWidth, scaledHeight, true)
+            if (toCompress !== bitmap) toCompress.recycle()
+            toCompress = scaled
         }
-        val out = ByteArrayOutputStream()
-        bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)
-        bitmap.recycle()
-        return out.toByteArray()
+        jpegOut.reset()
+        toCompress.compress(Bitmap.CompressFormat.JPEG, quality, jpegOut)
+        if (toCompress !== bitmap) toCompress.recycle()
+        return jpegOut.toByteArray()
+    }
+
+    /** Quality preset changed width: resize virtual display + reader. */
+    private fun resizeCaptureIfNeeded() {
+        val display = virtualDisplay ?: return
+        val metrics = resources.displayMetrics
+        val fullW = metrics.widthPixels
+        val fullH = metrics.heightPixels
+        val width = min(fullW, maxWidth)
+        val height = max(2, fullH * width / fullW)
+        if (width == captureWidth && height == captureHeight) return
+        try {
+            val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+            val old = imageReader
+            imageReader = reader
+            display.resize(width, height, screenDensity)
+            display.surface = reader.surface
+            captureWidth = width
+            captureHeight = height
+            try { old?.close() } catch (e: Exception) { /* ignore */ }
+        } catch (e: Exception) { /* keep old size; stream continues */ }
     }
 
     private fun stopCapture() {
@@ -338,6 +441,7 @@ class HostService : Service() {
             try { it.stop() } catch (e: Exception) { /* ignore */ }
         }
         projection = null
+        reusableBitmap?.recycle(); reusableBitmap = null
         captureThread?.interrupt()
         captureThread = null
     }
@@ -347,6 +451,35 @@ class HostService : Service() {
     // ------------------------------------------------------------------
 
     private fun connect() {
+        if (!running || authFailed) return
+        if (connecting || webSocket != null || wakingServer) return
+        // Render free tier sleeps after ~15 min idle; first request wakes
+        // it (30-60s). Wake patiently over HTTPS with clear status instead
+        // of error-looping. Skip when we authed recently (server awake).
+        if (System.currentTimeMillis() - lastAuthOkMs > 10 * 60_000L) {
+            wakingServer = true
+            setStatus("সার্ভার জাগছে… প্রথমবার ৩০–৬০ সেকেন্ড লাগতে পারে, অপেক্ষা করুন।")
+            val wakeGeneration = generation
+            Thread {
+                try {
+                    val healthUrl = SERVER_URL.replaceFirst("wss://", "https://")
+                        .replaceFirst("ws://", "http://") + "/health"
+                    wakeClient.newCall(Request.Builder().url(healthUrl).build())
+                        .execute().use { /* any response = server awake */ }
+                } catch (e: Exception) { /* still try the socket below */ }
+                mainHandler.post {
+                    wakingServer = false
+                    if (running && !authFailed && wakeGeneration == generation &&
+                        webSocket == null && !connecting
+                    ) openSocket()
+                }
+            }.apply { isDaemon = true; name = "host-wake"; start() }
+            return
+        }
+        openSocket()
+    }
+
+    private fun openSocket() {
         if (!running || authFailed) return
         if (connecting || webSocket != null) return
         connecting = true
@@ -402,10 +535,12 @@ class HostService : Service() {
         if (!running || authFailed || reconnectScheduled) return
         reconnectScheduled = true
         reconnectAttempt++
-        // Fast first retry (~1s), then 2/4/8/15, capped at 30s.
-        val delaySec = min(30L, reconnectBaseSec.toLong() shl min(reconnectAttempt - 1, 4))
+        // Fast first retry (~1s), then 2/4/8/16 capped 20s, + jitter so
+        // host+controller don't retry in lockstep and collide.
+        val delaySec = min(20L, reconnectBaseSec.toLong() shl min(reconnectAttempt - 1, 4))
         val scheduledGeneration = generation
-        val deadline = System.currentTimeMillis() + delaySec * 1000L
+        val delayMs = delaySec * 1000L + (Math.random() * 500).toLong()
+        val deadline = System.currentTimeMillis() + delayMs
         val countdown = object : Runnable {
             override fun run() {
                 if (!reconnectScheduled || scheduledGeneration != generation) return
@@ -425,7 +560,7 @@ class HostService : Service() {
             if (running && !authFailed && scheduledGeneration == generation) connect()
         }
         reconnectRunnable = runnable
-        mainHandler.postDelayed(runnable, delaySec * 1000L)
+        mainHandler.postDelayed(runnable, delayMs)
     }
 
     private fun sendJson(json: JSONObject) {
@@ -437,6 +572,7 @@ class HostService : Service() {
         when (json.optString("type")) {
             "auth_ok" -> {
                 connecting = false
+                lastAuthOkMs = System.currentTimeMillis()
                 reconnectAttempt = 0
                 cancelPendingReconnect()
                 setStatus(
@@ -503,7 +639,13 @@ class HostService : Service() {
                 webSocket = null
             }
             "control" -> handleControl(json)
-            "ping" -> sendJson(JSONObject().put("type", "pong").put("t", json.optLong("t")))
+            "ping", "feedback" -> {
+                feedbackRttMs = json.optLong("rtt", feedbackRttMs)
+                if (json.optString("type") == "ping") {
+                    sendJson(JSONObject().put("type", "pong").put("t", json.optLong("t"))
+                        .put("dropped", droppedFrames))
+                }
+            }
             "chat" -> {
                 val msg = json.optString("text").take(500)
                 if (msg.isNotEmpty()) {
@@ -581,6 +723,15 @@ class HostService : Service() {
             return
         }
         val service = RemoteAccessibilityService.instance
+        val needsAccessibility = action in setOf(
+            "tap", "longpress", "swipe", "global", "type_text"
+        )
+        if (needsAccessibility && service == null) {
+            sendJson(JSONObject().put("type", "ack").put("what", "control_error")
+                .put("error", "বাসার ফোনে Accessibility (CTH Remote Support Control) ON করা নেই — ওই ফোনের সেটিংস থেকে ON করতে হবে।"))
+            setStatus("Controller কন্ট্রোল চাইছে, কিন্তু Accessibility ON নেই।")
+            return
+        }
         when (action) {
             "macro" -> openMacro(json.optString("name"))
             "tap" -> service?.tap(json.optDouble("x", 0.5).toFloat(), json.optDouble("y", 0.5).toFloat())
@@ -590,7 +741,23 @@ class HostService : Service() {
                 json.optDouble("x2", 0.5).toFloat(), json.optDouble("y2", 0.5).toFloat(),
                 json.optLong("duration", 300L)
             )
-            "global" -> service?.globalAction(json.optString("name"))
+            "global" -> {
+                val ok = service?.globalAction(json.optString("name")) == true
+                if (!ok) sendJson(JSONObject().put("type", "ack")
+                    .put("what", "control_error")
+                    .put("error", "এই কাজটা এই ফোনে Android করতে দিল না (যেমন পুরোনো Android-এ Lock)।"))
+            }
+            "type_text" -> typeText(json.optString("text").take(2000))
+            "clipboard_get" -> sendClipboardToController()
+            "volume_mute" -> muteVolume()
+            "brightness" -> {
+                openMacro("display")
+                sendJson(JSONObject().put("type", "ack").put("what", "control_error")
+                    .put("error", "Android সরাসরি brightness বদলাতে দেয় না — বাসার ফোনে Display সেটিংস খুলে দেওয়া হয়েছে।"))
+            }
+            "rotate_hint" -> sendJson(JSONObject().put("type", "ack")
+                .put("what", "control_error")
+                .put("error", "স্ক্রিন ঘোরানো বাসার ফোনের Auto-rotate-এর উপর নির্ভর করে; Controller থেকে জোর করে ঘোরানো যায় না।"))
             "volume" -> adjustVolume(json.optInt("dir", 0))
             "wake" -> wakeScreen()
             "torch" -> setTorch(json.optBoolean("on", !torchOn))
@@ -599,6 +766,7 @@ class HostService : Service() {
                 fps = json.optInt("fps", fps).coerceIn(1, 20)
                 jpegQuality = json.optInt("quality", jpegQuality).coerceIn(20, 90)
                 maxWidth = json.optInt("maxWidth", maxWidth).coerceIn(360, 1280)
+                mainHandler.post { resizeCaptureIfNeeded() }
                 sendJson(JSONObject().put("type", "ack").put("what", "settings")
                     .put("fps", fps).put("quality", jpegQuality).put("maxWidth", maxWidth))
             }
@@ -620,6 +788,57 @@ class HostService : Service() {
                 if (msg.isNotEmpty()) mainHandler.post {
                     Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
                 }
+            }
+        }
+    }
+
+    private fun muteVolume() {
+        try {
+            val audio = getSystemService(AudioManager::class.java)
+            val muted = audio.isStreamMute(AudioManager.STREAM_MUSIC)
+            audio.adjustStreamVolume(
+                AudioManager.STREAM_MUSIC,
+                if (muted) AudioManager.ADJUST_UNMUTE else AudioManager.ADJUST_MUTE,
+                AudioManager.FLAG_SHOW_UI
+            )
+            sendJson(JSONObject().put("type", "ack").put("what", "mute")
+                .put("muted", !muted))
+        } catch (e: Exception) {
+            sendJson(JSONObject().put("type", "ack").put("what", "control_error")
+                .put("error", "Mute করা গেল না এই ফোনে।"))
+        }
+    }
+
+    private fun typeText(text: String) {
+        if (text.isEmpty()) return
+        // Clipboard first (paste fallback), then accessibility set-text.
+        setClipboard(text)
+        mainHandler.postDelayed({
+            val ok = RemoteAccessibilityService.instance?.typeText(text) == true
+            sendJson(JSONObject().put("type", "ack").put("what", "type_text")
+                .put("ok", ok)
+                .put("error", if (ok) "" else
+                    "লেখা clipboard-এ বসানো হয়েছে। বাসার ফোনে লেখার জায়গায় ট্যাপ করে long-press → Paste করুন (কোনো field সিলেক্ট করা ছিল না)।"))
+        }, 150L)
+    }
+
+    private fun sendClipboardToController() {
+        mainHandler.post {
+            try {
+                val clipboard = getSystemService(ClipboardManager::class.java)
+                val text = clipboard.primaryClip
+                    ?.takeIf { it.itemCount > 0 }
+                    ?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
+                if (text.isEmpty()) {
+                    sendJson(JSONObject().put("type", "ack").put("what", "control_error")
+                        .put("error", "বাসার ফোনের clipboard খালি, অথবা Android পেছন থেকে clipboard পড়তে দিল না।"))
+                } else {
+                    sendJson(JSONObject().put("type", "clipboard")
+                        .put("text", text.take(4000)))
+                }
+            } catch (e: Exception) {
+                sendJson(JSONObject().put("type", "ack").put("what", "control_error")
+                    .put("error", "Clipboard পড়া গেল না (Android বাধা দিয়েছে)।"))
             }
         }
     }
@@ -668,7 +887,12 @@ class HostService : Service() {
                 val clipboard = getSystemService(ClipboardManager::class.java)
                 clipboard.setPrimaryClip(ClipData.newPlainText("CTH Remote Support", text))
                 Toast.makeText(this, "Clipboard text received from controller", Toast.LENGTH_SHORT).show()
-            } catch (e: Exception) { /* Android may block background clipboard writes */ }
+                sendJson(JSONObject().put("type", "ack").put("what", "clipboard_set")
+                    .put("ok", true))
+            } catch (e: Exception) {
+                sendJson(JSONObject().put("type", "ack").put("what", "control_error")
+                    .put("error", "Clipboard-এ বসানো গেল না (Android বাধা দিয়েছে)।"))
+            }
         }
     }
 
@@ -745,14 +969,23 @@ class HostService : Service() {
     }
 
     private fun openApp(pkg: String) {
-        if (pkg.isEmpty()) return
         // Only launch apps that appear in the launcher list we sent.
-        if (launcherApps().none { it.second == pkg }) return
+        if (pkg.isEmpty() || launcherApps().none { it.second == pkg }) {
+            sendJson(JSONObject().put("type", "ack").put("what", "control_error")
+                .put("error", "এই অ্যাপটা বাসার ফোনে পাওয়া গেল না।"))
+            return
+        }
         try {
-            val launch = packageManager.getLaunchIntentForPackage(pkg) ?: return
+            val launch = packageManager.getLaunchIntentForPackage(pkg)
+                ?: throw Exception("no launch intent")
             launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             startActivity(launch)
-        } catch (e: Exception) { /* ignore */ }
+            sendJson(JSONObject().put("type", "ack").put("what", "open_app")
+                .put("package", pkg))
+        } catch (e: Exception) {
+            sendJson(JSONObject().put("type", "ack").put("what", "control_error")
+                .put("error", "অ্যাপটা খোলা গেল না বাসার ফোনে।"))
+        }
     }
 
     // ------------------------------------------------------------------
@@ -940,12 +1173,12 @@ class HostService : Service() {
                         val buffer = image.planes[0].buffer
                         val jpeg = ByteArray(buffer.remaining())
                         buffer.get(jpeg)
-                        if ((webSocket?.queueSize() ?: 0L) <= 256 * 1024L) {
-                            val framed = ByteArray(jpeg.size + 1)
-                            framed[0] = FRAME_CAMERA
-                            System.arraycopy(jpeg, 0, framed, 1, jpeg.size)
-                            webSocket?.send(ByteString.of(*framed))
-                        }
+                        if ((webSocket?.queueSize() ?: 0L) <= 64 * 1024L) {
+                            webSocket?.send(
+                                Buffer().writeByte(FRAME_CAMERA.toInt())
+                                    .write(jpeg).readByteString()
+                            )
+                        } else droppedFrames++
                         lastCameraFrameMs = now
                     }
                 } catch (e: Exception) {
@@ -1150,7 +1383,7 @@ class HostService : Service() {
         val power = getSystemService(PowerManager::class.java)
         wakeLock = power.newWakeLock(
             PowerManager.PARTIAL_WAKE_LOCK, "CTHRemoteSupport:host"
-        ).apply { setReferenceCounted(false); acquire() }
+        ).apply { setReferenceCounted(false); acquire(4 * 60 * 60 * 1000L) }
     }
 
     private fun stopEverything() {

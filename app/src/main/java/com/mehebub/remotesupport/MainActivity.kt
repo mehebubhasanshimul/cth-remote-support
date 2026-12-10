@@ -2,6 +2,7 @@ package com.mehebub.remotesupport
 
 import android.Manifest
 import android.app.Activity
+import android.animation.ObjectAnimator
 import android.app.AlertDialog
 import android.app.DownloadManager
 import android.content.BroadcastReceiver
@@ -19,6 +20,10 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.projection.MediaProjectionManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -32,6 +37,7 @@ import android.text.InputType
 import android.util.Base64
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
@@ -64,7 +70,7 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.min
 
 /**
- * CTH Remote Support v3.1.0 Pro (all features free) — one APK, two modes, elderly-simple easy mode.
+ * CTH Remote Support v3.2.0 Pro (all features free) — one APK, two modes, elderly-simple easy mode.
  * Host (home phone): explicit MediaProjection consent, visible foreground
  * service notification, optional auto-minimize to Home after Start.
  * Controller (Mehebub's phone): fullscreen live screen, camera view,
@@ -76,7 +82,18 @@ import kotlin.math.min
 class MainActivity : Activity() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val client = OkHttpClient.Builder().pingInterval(10, TimeUnit.SECONDS).build()
+    // v3.2.0: 70s connect timeout for Render cold-start (was 10s default,
+    // which failed every server wake-up = apparent constant disconnects).
+    private val client = OkHttpClient.Builder()
+        .pingInterval(10, TimeUnit.SECONDS)
+        .connectTimeout(70, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .build()
+    private val wakeClient = OkHttpClient.Builder()
+        .connectTimeout(70, TimeUnit.SECONDS)
+        .readTimeout(70, TimeUnit.SECONDS)
+        .build()
 
     // Views
     private lateinit var codeField: EditText
@@ -173,6 +190,18 @@ class MainActivity : Activity() {
     private var fullscreen = false
     private var torchOn = false
     private var cameraMode = "off" // off | front | back
+    @Volatile private var lastAuthOkMs = 0L
+    @Volatile private var wakingServer = false
+    private var reconnectCount = 0
+    private var droppedFramesLocal = 0L
+    private var hostDroppedFrames = 0L
+    private var hudView: TextView? = null
+    private var diagnosticsView: TextView? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var zoomScale = 1f
+    private var permissionRows: MutableList<Pair<TextView, () -> Boolean>>? = null
+    private var panX = 0f
+    private var panY = 0f
 
     // Controller incoming file
     private var incomingFileId: String? = null
@@ -193,7 +222,8 @@ class MainActivity : Activity() {
             if (controllerWanted && hostPresent && statsTick % 2 == 0 &&
                 (controllerSocket?.queueSize() ?: Long.MAX_VALUE) < 64 * 1024L
             ) {
-                sendRaw(JSONObject().put("type", "ping").put("t", System.currentTimeMillis()))
+                sendRaw(JSONObject().put("type", "ping").put("t", System.currentTimeMillis())
+                    .put("rtt", latencyMs))
             }
             mainHandler.postDelayed(this, 1000L)
         }
@@ -223,14 +253,59 @@ class MainActivity : Activity() {
         HostService.approvalListener = { name ->
             runOnUiThread { showApprovalDialog(name) }
         }
+        registerNetworkCallback()
+        // First launch: ask for ALL permissions up front (checklist).
+        if (!prefs().getBoolean("perm_setup_seen", false)) {
+            mainHandler.postDelayed({ showPermissionChecklist(firstLaunch = true) }, 700L)
+        }
         maybeGrantConsent(intent)
         checkForUpdate(manual = false)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Returning from a settings page: refresh live permission status.
+        refreshPermissionRows()
+        refreshHealthChecklist()
     }
 
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         setIntent(intent)
         maybeGrantConsent(intent)
+    }
+
+    /** Net back / Wi-Fi<->mobile: reconnect immediately, skip backoff. */
+    private fun registerNetworkCallback() {
+        try {
+            val cm = getSystemService(ConnectivityManager::class.java)
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    runOnUiThread {
+                        if (controllerWanted && !controllerAuthFailed &&
+                            controllerSocket == null && !controllerConnecting
+                        ) {
+                            cancelControllerReconnect()
+                            controllerAttempt = 0
+                            openControllerSocket()
+                        }
+                    }
+                }
+                override fun onLost(network: Network) {
+                    runOnUiThread {
+                        if (controllerWanted) setStatus(t(
+                            "ইন্টারনেট কেটে গেছে। নেট ফিরলেই নিজে কানেক্ট হবে…",
+                            "Internet lost. Will reconnect as soon as it returns…"))
+                    }
+                }
+            }
+            networkCallback = callback
+            cm.registerNetworkCallback(
+                NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build(), callback
+            )
+        } catch (e: Exception) { /* timer reconnect still covers it */ }
     }
 
     private fun maybeGrantConsent(intent: Intent?) {
@@ -243,6 +318,13 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        try {
+            networkCallback?.let {
+                getSystemService(ConnectivityManager::class.java)
+                    .unregisterNetworkCallback(it)
+            }
+        } catch (e: Exception) { /* ignore */ }
+        networkCallback = null
         HostService.statusListener = null
         HostService.chatListener = null
         HostService.fileOfferListener = null
@@ -384,7 +466,7 @@ class MainActivity : Activity() {
         })
         val titleBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         titleBox.addView(label("CTH Remote Support", 24f, true).apply { setPadding(0, 0, 0, 0) })
-        titleBox.addView(smallLabel("v3.1.0 Pro • সব ফিচার ফ্রি • Developer: MEHEBUB HASAN SHIMUL").apply { setPadding(0, dp(2), 0, 0) })
+        titleBox.addView(smallLabel("v3.2.0 Pro • সব ফিচার ফ্রি • Developer: MEHEBUB HASAN SHIMUL").apply { setPadding(0, dp(2), 0, 0) })
         titleRow.addView(titleBox)
         header.addView(titleRow)
         header.addView(
@@ -458,6 +540,12 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, dp(2), 0, dp(6)) }
         }
         statusCard.addView(statusPill)
+        // Animated live indicator (gentle pulse).
+        ObjectAnimator.ofFloat(statusPill, "alpha", 1f, 0.55f, 1f).apply {
+            duration = 1600L
+            repeatCount = ObjectAnimator.INFINITE
+            start()
+        }
         statusView = label(t("প্রস্তুত।", "Ready."), 14f)
         statusCard.addView(statusView)
         statsView = smallLabel("")
@@ -495,7 +583,7 @@ class MainActivity : Activity() {
         healthCard.addView(buttonRow(
             rowButton(t("📷 Camera", "📷 Camera")) { requestCameraPermission() },
             rowButton(t("🔔 Notification", "🔔 Notification")) { openNotificationAccess() },
-            rowButton(t("↻ আবার চেক", "↻ Recheck")) { refreshHealthChecklist() }
+            rowButton(t("🔐 Permission", "🔐 Permissions")) { showPermissionChecklist() }
         ))
         section(healthCard)
 
@@ -581,7 +669,14 @@ class MainActivity : Activity() {
             "Scanning fills the code/PIN and connects automatically. Or type them below."
         )))
         ctrlCard.addView(hugeButton(t("▶ Connect — কানেক্ট করুন", "▶ Connect")) { connectController() })
+        ctrlCard.addView(hugeButton(t("🔄 আবার কানেক্ট করুন (Reconnect)", "🔄 Reconnect now")) {
+            reconnectControllerNow()
+        })
         ctrlCard.addView(button(t("⏹ Disconnect — বন্ধ করুন", "⏹ Disconnect")) { disconnectController() })
+        diagnosticsView = smallLabel(t(
+            "Diagnostics: এখনো কানেক্ট হয়নি।",
+            "Diagnostics: not connected yet."))
+        ctrlCard.addView(diagnosticsView)
 
         screenFrame = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -606,6 +701,15 @@ class MainActivity : Activity() {
         }
         screenFrame.addView(screenView)
         screenFrame.addView(cameraView)
+        hudView = TextView(this).apply {
+            text = ""
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#AA000000"))
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            layoutParams = FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START)
+        }
+        screenFrame.addView(hudView)
         annotationView = AnnotationView(this).apply {
             layoutParams = FrameLayout.LayoutParams(-1, -1)
         }
@@ -638,6 +742,19 @@ class MainActivity : Activity() {
             }
         ))
         ctrlCard.addView(buttonRow(
+            rowButton(t("🔇 Mute/Unmute", "🔇 Mute/Unmute")) {
+                sendControlAction("volume_mute", JSONObject())
+            },
+            rowButton(t("🔆 Brightness", "🔆 Brightness")) {
+                sendControlAction("brightness", JSONObject())
+            },
+            rowButton(t("⌨️ লেখা পাঠাও", "⌨️ Type text")) { showTypeTextDialog() },
+            rowButton(t("🔍 Zoom reset", "🔍 Zoom reset")) { resetZoom() }
+        ))
+        ctrlCard.addView(smallLabel(t(
+            "স্ক্রিনে: ট্যাপ, লং-প্রেস, ড্র্যাগ/সোয়াইপ, দুই আঙুলে pinch zoom ও scroll।",
+            "On screen: tap, long-press, drag/swipe, two-finger pinch zoom and scroll.")))
+        ctrlCard.addView(buttonRow(
             rowButton(t("📷 Front cam", "📷 Front cam")) { setCameraMode("front") },
             rowButton(t("📷 Back cam", "📷 Back cam")) { setCameraMode("back") },
             rowButton(t("📷 Cam off", "📷 Cam off")) { setCameraMode("off") },
@@ -645,7 +762,12 @@ class MainActivity : Activity() {
         ))
         ctrlCard.addView(buttonRow(
             rowButton(t("📸 Screenshot", "📸 Screenshot")) { saveScreenshot() },
-            rowButton(t("↻ Rotate", "↻ Rotate")) { screenView.rotation = (screenView.rotation + 90f) % 360f },
+            rowButton(t("↻ Rotate?", "↻ Rotate?")) {
+                sendControlAction("rotate_hint", JSONObject())
+                setStatus(t(
+                    "স্ক্রিন ঘোরানো বাসার ফোনের Auto-rotate-এর উপর নির্ভর করে — ওই ফোন ঘোরালে এখানেও ঘুরবে।",
+                    "Rotation follows the home phone's Auto-rotate — turn that phone and this view follows."))
+            },
             rowButton(t("⤢ Fit/Stretch", "⤢ Fit/Stretch")) {
                 screenView.scaleType =
                     if (screenView.scaleType == ImageView.ScaleType.FIT_CENTER)
@@ -656,11 +778,13 @@ class MainActivity : Activity() {
                 setStatus(t("Host থেকে অ্যাপের তালিকা আসছে…", "Loading app list from host…"))
             }
         ))
+        ctrlCard.addView(smallLabel(t(
+            "⚡ Quality: Turbo = সবচেয়ে দ্রুত (ধীর নেটে), HD = পরিষ্কার ছবি (ভালো নেটে)",
+            "⚡ Quality: Turbo = fastest (slow net), HD = clearest (good net)")))
         ctrlCard.addView(buttonRow(
-            rowButton(t("🐢 Low", "🐢 Low")) { sendQualityPreset(5, 35, 480) },
-            rowButton(t("⚖ Fast", "⚖ Fast")) { sendQualityPreset(10, 45, 720) },
-            rowButton(t("🚀 High", "🚀 High")) { sendQualityPreset(12, 60, 960) },
-            rowButton(t("🔥 Ultra", "🔥 Ultra")) { sendQualityPreset(15, 75, 1080) }
+            rowButton(t("🚀 Turbo", "🚀 Turbo")) { sendQualityPreset(8, 35, 640) },
+            rowButton(t("⚖ Balanced", "⚖ Balanced")) { sendQualityPreset(10, 45, 720) },
+            rowButton(t("🖥 HD", "🖥 HD")) { sendQualityPreset(12, 60, 960) }
         ))
         ctrlCard.addView(buttonRow(
             rowButton(t("✏️ আঁকুন (Annotation)", "✏️ Annotate")) { toggleAnnotate() }.also { annotateButton = it },
@@ -677,6 +801,10 @@ class MainActivity : Activity() {
         ))
         ctrlCard.addView(buttonRow(
             rowButton(t("📋 Clipboard পাঠাও", "📋 Send clipboard")) { showClipboardDialog() },
+            rowButton(t("📥 Host clipboard আনো", "📥 Get host clipboard")) {
+                sendControlAction("clipboard_get", JSONObject())
+                setStatus(t("Host clipboard আনা হচ্ছে…", "Fetching host clipboard…"))
+            },
             rowButton(t("📁 ফাইল পাঠাও", "📁 Send file")) { pickFile(REQUEST_FILE_CONTROLLER) },
             rowButton(t("ℹ Device info", "ℹ Device info")) { sendControlAction("info", JSONObject()) }
         ))
@@ -763,7 +891,7 @@ class MainActivity : Activity() {
             "After reboot the host auto-connects to the relay (control/camera/notifications work). Screen view still needs one Android consent tap — tap the notification to grant it."
         )))
         settingsCard.addView(label(t("⭐ Pro সেটিংস (সব ফ্রি)", "⭐ Pro settings (all free)"), 16f, true))
-        settingsCard.addView(smallLabel(t("বর্তমান ভার্সন: v3.1.0 (7)", "Current version: v3.1.0 (7)")))
+        settingsCard.addView(smallLabel(t("বর্তমান ভার্সন: v3.2.0 (8)", "Current version: v3.2.0 (8)")))
         settingsCard.addView(button(t("🔄 আপডেট চেক করুন (Update Center)", "🔄 Check for update (Update Center)"), true) {
             checkForUpdate(manual = true)
         })
@@ -792,6 +920,9 @@ class MainActivity : Activity() {
         )))
         settingsCard.addView(button("") { cycleIdleDisconnect() }.also { idleButton = it })
         updateIdleButton()
+        settingsCard.addView(button(t(
+            "🔐 সব Permission চেক করুন (চেকলিস্ট)",
+            "🔐 Check all permissions (checklist)")) { showPermissionChecklist() })
         settingsCard.addView(button(t("💾 সেটিংস সেভ করো", "💾 Save settings"), true) {
             saveSettings()
             setStatus(t("সেটিংস সেভ হয়েছে।", "Settings saved."))
@@ -933,11 +1064,34 @@ class MainActivity : Activity() {
         statsView.text =
             "Host: ${if (hostPresent) "online" else "offline"} • FPS: $fpsNow • ${kbNow} KB/s • " +
                 "Latency: ${if (latencyMs >= 0) "$latencyMs ms" else "—"} • Session: $timer • Camera: $cameraMode"
+        hudView?.text = if (controllerWanted)
+            "⚡ ${if (latencyMs >= 0) "$latencyMs ms" else "—"} • $fpsNow FPS • ${kbNow * 8} kbps"
+            else ""
+        diagnosticsView?.text = t(
+            "Diagnostics: ping ${if (latencyMs >= 0) "$latencyMs ms" else "—"} • FPS $fpsNow • " +
+                "${kbNow * 8} kbps • dropped ${droppedFramesLocal + hostDroppedFrames} • " +
+                "reconnect $reconnectCount বার • queue ${(controllerSocket?.queueSize() ?: 0L) / 1024} KB",
+            "Diagnostics: ping ${if (latencyMs >= 0) "$latencyMs ms" else "—"} • FPS $fpsNow • " +
+                "${kbNow * 8} kbps • dropped ${droppedFramesLocal + hostDroppedFrames} • " +
+                "reconnects $reconnectCount • queue ${(controllerSocket?.queueSize() ?: 0L) / 1024} KB")
         // Latency history is appended on each real pong (see pong handler),
         // never repeated from a stale value. No pong for 5s = unknown.
         if (controllerWanted && hostPresent && lastPongMs > 0 &&
             System.currentTimeMillis() - lastPongMs > 5000L
         ) latencyMs = -1L
+        // Dead-connection watchdog: host present but no pong for 15s =
+        // half-open socket. Force-close so reconnect starts immediately.
+        if (controllerWanted && hostPresent && controllerSocket != null &&
+            lastPongMs > 0 && System.currentTimeMillis() - lastPongMs > 15000L
+        ) {
+            lastPongMs = 0L
+            addLog("Watchdog: no pong 15s, forcing reconnect")
+            try { controllerSocket?.cancel() } catch (e: Exception) { /* ignore */ }
+            controllerSocket = null
+            controllerConnecting = false
+            hostPresent = false
+            scheduleControllerReconnect()
+        }
         if (sessionStartMs > 0 && controllerWanted &&
             System.currentTimeMillis() - lastStatsCheckpointMs > 30000L
         ) {
@@ -976,19 +1130,25 @@ class MainActivity : Activity() {
             }
             if (changed) p.edit().putString("profiles", profiles.toString()).apply()
         } catch (e: Exception) { /* ignore */ }
-        // v3.1.0 fast profile migration (once): 720px, JPEG 45, 10 FPS,
+        // v3.2.0 fast profile migration (once): 720px, JPEG 45, 10 FPS,
         // 1s first reconnect — the old defaults queued seconds of video.
         if (!p.getBoolean("v31_fast_defaults", false)) {
             p.edit().putInt("fps", 10).putInt("quality", 45)
                 .putInt("reconnect_sec", 1).putInt("max_width", 720)
                 .putBoolean("v31_fast_defaults", true).apply()
         }
+        // v3.2.0 leaner default: Turbo 640px / JPEG 38 / 8 FPS.
+        if (!p.getBoolean("v32_turbo_defaults", false)) {
+            p.edit().putInt("fps", 8).putInt("quality", 38)
+                .putInt("max_width", 640)
+                .putBoolean("v32_turbo_defaults", true).apply()
+        }
         codeField.setText(p.getString("code", ""))
         passwordField.setText(p.getString("password", ""))
         if (::ctrlCodeField.isInitialized) ctrlCodeField.setText(p.getString("code", ""))
         if (::ctrlPinField.isInitialized) ctrlPinField.setText(p.getString("password", ""))
-        fpsField.setText(p.getInt("fps", 10).toString())
-        qualityField.setText(p.getInt("quality", 45).toString())
+        fpsField.setText(p.getInt("fps", 8).toString())
+        qualityField.setText(p.getInt("quality", 38).toString())
         reconnectField.setText(p.getInt("reconnect_sec", 1).toString())
     }
 
@@ -1020,7 +1180,7 @@ class MainActivity : Activity() {
         return true
     }
 
-    private fun resolution(): Int = prefs().getInt("max_width", 720)
+    private fun resolution(): Int = prefs().getInt("max_width", 640)
 
     private fun updateResolutionButton() {
         if (::resolutionButton.isInitialized) {
@@ -1246,8 +1406,8 @@ class MainActivity : Activity() {
                     serverUrl = HostService.SERVER_URL,
                     code = codeField.text.toString().trim(),
                     password = passwordField.text.toString(),
-                    fps = fpsField.text.toString().toIntOrNull() ?: 10,
-                    quality = qualityField.text.toString().toIntOrNull() ?: 45,
+                    fps = fpsField.text.toString().toIntOrNull() ?: 8,
+                    quality = qualityField.text.toString().toIntOrNull() ?: 38,
                     maxWidth = resolution(),
                     reconnectSec = reconnectField.text.toString().toIntOrNull() ?: 1,
                     keepAwake = prefs().getBoolean("keep_awake", true)
@@ -1281,6 +1441,134 @@ class MainActivity : Activity() {
                 handlePickedFile(data.data!!, requestCode == REQUEST_FILE_HOST)
             }
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Permission setup (first launch + Settings re-open)
+    // ------------------------------------------------------------------
+
+    private fun notificationGranted(): Boolean =
+        Build.VERSION.SDK_INT < 33 ||
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+
+    private fun cameraGranted(): Boolean =
+        checkSelfPermission(Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+
+    private fun notificationAccessGranted(): Boolean {
+        val listeners = Settings.Secure.getString(
+            contentResolver, "enabled_notification_listeners") ?: ""
+        return listeners.contains(packageName)
+    }
+
+    private fun batteryUnrestricted(): Boolean =
+        getSystemService(PowerManager::class.java)
+            .isIgnoringBatteryOptimizations(packageName)
+
+    private fun installAppsGranted(): Boolean =
+        Build.VERSION.SDK_INT < 26 || packageManager.canRequestPackageInstalls()
+
+    private fun refreshPermissionRows() {
+        val rows = permissionRows ?: return
+        for ((view, check) in rows) {
+            val ok = try { check() } catch (e: Exception) { false }
+            val base = view.tag as? String ?: view.text.toString()
+            view.text = (if (ok) "✅ " else "❌ ") + base
+        }
+    }
+
+    /**
+     * Bengali checklist of every permission. Runtime ones (notifications,
+     * camera) are requested by popup; special-access ones Android only
+     * grants from Settings, so each row opens the right page and status
+     * refreshes on return. Skipping never blocks app use.
+     * Note: this app does not use "display over other apps", so it is
+     * not requested. Screen-capture consent is per-session (Android
+     * rule) and is asked at Host Start.
+     */
+    private fun showPermissionChecklist(firstLaunch: Boolean = false) {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(8), dp(18), dp(8))
+        }
+        container.addView(smallLabel(t(
+            "সব permission একবারে দিয়ে রাখলে পরে ঝামেলা হবে না। যেকোনোটা বাদ দিলেও অ্যাপ চলবে। " +
+                "স্ক্রিন শেয়ারের অনুমতি Android-এর নিয়মে Host শুরু করার সময় প্রতিবার চাইবে।",
+            "Granting everything once avoids trouble later. Skipping any item still lets the app run. " +
+                "Screen-share consent is asked at Host start (Android rule).")))
+        val rows = mutableListOf<Pair<TextView, () -> Boolean>>()
+        fun row(labelText: String, check: () -> Boolean, action: () -> Unit) {
+            val view = label(labelText, 15f).apply {
+                tag = labelText
+                setPadding(dp(6), dp(10), dp(6), dp(10))
+                setOnClickListener { action() }
+            }
+            rows.add(view to check)
+            container.addView(view)
+        }
+        row(t("নোটিফিকেশন (session চলার খবর দেখাতে)", "Notifications (session status)"),
+            { notificationGranted() }) { requestNotificationPermission() }
+        row(t("ক্যামেরা (QR স্ক্যান + Host ক্যামেরা)", "Camera (QR scan + host camera)"),
+            { cameraGranted() }) { requestCameraPermission() }
+        row(t("Accessibility — CTH Remote Support Control ON করুন (কন্ট্রোলের জন্য)",
+            "Accessibility — turn ON CTH Remote Support Control (for control)"),
+            { RemoteAccessibilityService.isEnabled() }) {
+            try {
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            } catch (e: Exception) { openAppSettings() }
+        }
+        row(t("Notification access (Host নোটিফিকেশন পাঠাতে চাইলে)",
+            "Notification access (to forward host notifications)"),
+            { notificationAccessGranted() }) { openNotificationAccess() }
+        row(t("Battery Unrestricted (Host পেছনে চলতে)", "Battery Unrestricted (host in background)"),
+            { batteryUnrestricted() }) { requestBatteryUnrestricted() }
+        row(t("অজানা অ্যাপ ইনস্টল (অ্যাপের ভেতর আপডেটের জন্য)",
+            "Install unknown apps (for in-app updates)"),
+            { installAppsGranted() }) {
+            try {
+                if (Build.VERSION.SDK_INT >= 26) {
+                    startActivity(Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:$packageName")))
+                } else openAppSettings()
+            } catch (e: Exception) { openAppSettings() }
+        }
+        row(t("MIUI Autostart ON করুন (Xiaomi ফোনে; অ্যাপ থেকে যাচাই হয় না)",
+            "MIUI Autostart ON (Xiaomi; cannot be verified from app)"),
+            { false }) { openAutostartSettings() }
+        permissionRows = rows
+        val scroll = ScrollView(this).apply { addView(container) }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(t("🔐 সব Permission সেটআপ", "🔐 Permission setup"))
+            .setView(scroll)
+            .setPositiveButton(t("সব permission দিন", "Grant all")) { _, _ ->
+                // Sequential runtime popups; special-access rows above
+                // open their Settings pages one by one.
+                val wanted = mutableListOf<String>()
+                if (!notificationGranted() && Build.VERSION.SDK_INT >= 33) {
+                    wanted.add(Manifest.permission.POST_NOTIFICATIONS)
+                }
+                if (!cameraGranted()) wanted.add(Manifest.permission.CAMERA)
+                if (wanted.isNotEmpty()) {
+                    requestPermissions(wanted.toTypedArray(), 9)
+                }
+                prefs().edit().putBoolean("perm_setup_seen", true).apply()
+                setStatus(t(
+                    "বাকি permission-গুলোর জন্য সেটিংস → 🔐 Permission চেকলিস্ট থেকে একটা একটা করে ON করুন।",
+                    "For the rest, open Settings → 🔐 Permission checklist and enable them one by one."))
+            }
+            .setNegativeButton(t("পরে করবো", "Later")) { _, _ ->
+                prefs().edit().putBoolean("perm_setup_seen", true).apply()
+            }
+            .setOnDismissListener {
+                if (firstLaunch) {
+                    prefs().edit().putBoolean("perm_setup_seen", true).apply()
+                }
+            }
+            .create()
+        dialog.show()
+        refreshPermissionRows()
     }
 
     private fun requestNotificationPermission() {
@@ -1421,7 +1709,61 @@ class MainActivity : Activity() {
         addLog("Controller disconnected")
     }
 
+    private fun reconnectControllerNow() {
+        if (::ctrlCodeField.isInitialized && ctrlCodeField.text.toString().isNotBlank()) {
+            codeField.setText(ctrlCodeField.text.toString().trim())
+        }
+        if (::ctrlPinField.isInitialized && ctrlPinField.text.toString().isNotBlank()) {
+            passwordField.setText(ctrlPinField.text.toString())
+        }
+        if (!validateInputs()) return
+        controllerWanted = true
+        controllerAuthFailed = false
+        controllerAttempt = 0
+        cancelControllerReconnect()
+        controllerGeneration++
+        try { controllerSocket?.cancel() } catch (e: Exception) { /* ignore */ }
+        controllerSocket = null
+        controllerConnecting = false
+        wakingServer = false
+        hostPresent = false
+        setStatus(t("আবার কানেক্ট করা হচ্ছে…", "Reconnecting…"))
+        openControllerSocket()
+    }
+
     private fun openControllerSocket() {
+        if (!controllerWanted || controllerAuthFailed) return
+        if (controllerConnecting || controllerSocket != null || wakingServer) return
+        // Render free tier sleeps; wake it patiently (30-60s) with clear
+        // status instead of failing every 10s. Skip if authed recently.
+        if (System.currentTimeMillis() - lastAuthOkMs > 10 * 60_000L) {
+            wakingServer = true
+            setStatus(t(
+                "সার্ভার জাগছে… প্রথমবার ৩০–৬০ সেকেন্ড লাগতে পারে, অপেক্ষা করুন। বার বার বাটন চাপবেন না।",
+                "Waking the server… first time can take 30-60s, please wait."))
+            val wakeGeneration = controllerGeneration
+            Thread {
+                try {
+                    val healthUrl = HostService.SERVER_URL
+                        .replaceFirst("wss://", "https://")
+                        .replaceFirst("ws://", "http://") + "/health"
+                    wakeClient.newCall(Request.Builder().url(healthUrl).build())
+                        .execute().use { /* any response = awake */ }
+                } catch (e: Exception) { /* still try socket */ }
+                runOnUiThread {
+                    wakingServer = false
+                    if (controllerWanted && !controllerAuthFailed &&
+                        wakeGeneration == controllerGeneration &&
+                        controllerSocket == null && !controllerConnecting
+                    ) openControllerSocketInternal()
+                }
+            }.apply { isDaemon = true; name = "ctrl-wake"; start() }
+            return
+        }
+        openControllerSocketInternal()
+    }
+
+    private fun openControllerSocketInternal() {
         if (!controllerWanted || controllerAuthFailed) return
         if (controllerConnecting || controllerSocket != null) return
         controllerConnecting = true
@@ -1482,6 +1824,7 @@ class MainActivity : Activity() {
     /** Latest-frame-only JPEG decode on a background thread. */
     private fun submitFrame(kind: Byte, jpeg: ByteArray) {
         synchronized(frameLock) {
+            if (pendingFrame != null) droppedFramesLocal++
             pendingFrame = kind to jpeg
             if (frameWorkerRunning) return
             frameWorkerRunning = true
@@ -1518,11 +1861,13 @@ class MainActivity : Activity() {
         if (!controllerWanted || controllerAuthFailed || controllerReconnectScheduled) return
         controllerReconnectScheduled = true
         controllerAttempt++
-        // Fast first retry (~1s), then 2/4/8/15, capped at 30s.
+        reconnectCount++
+        // Fast first retry (~1s), then 2/4/8/16 capped 20s + jitter.
         val base = (reconnectField.text.toString().toIntOrNull() ?: 1).coerceIn(1, 30)
-        val delaySec = min(30L, base.toLong() shl min(controllerAttempt - 1, 4))
+        val delaySec = min(20L, base.toLong() shl min(controllerAttempt - 1, 4))
+        val delayMs = delaySec * 1000L + (Math.random() * 500).toLong()
         val scheduledGeneration = controllerGeneration
-        reconnectDeadlineMs = System.currentTimeMillis() + delaySec * 1000L
+        reconnectDeadlineMs = System.currentTimeMillis() + delayMs
         runOnUiThread {
             setStatus(t(
                 "ইন্টারনেট কেটে গেছে। ${delaySec} সেকেন্ড পরে নিজে আবার কানেক্ট হবে…",
@@ -1538,13 +1883,14 @@ class MainActivity : Activity() {
             ) openControllerSocket()
         }
         controllerReconnectRunnable = runnable
-        mainHandler.postDelayed(runnable, delaySec * 1000L)
+        mainHandler.postDelayed(runnable, delayMs)
     }
 
     private fun handleControllerMessage(json: JSONObject) {
         when (json.optString("type")) {
             "auth_ok" -> {
                 controllerConnecting = false
+                lastAuthOkMs = System.currentTimeMillis()
                 controllerAttempt = 0
                 cancelControllerReconnect()
                 if (sessionStartMs == 0L) {
@@ -1561,7 +1907,7 @@ class MainActivity : Activity() {
                 // Push the fast profile so an old host setting cannot queue
                 // seconds of video. Bandwidth saver keeps its low step.
                 if (prefs().getBoolean("bandwidth_saver", false)) applyQualityStep(0)
-                else if (prefs().getBoolean("auto_quality", true)) applyQualityStep(1)
+                else if (prefs().getBoolean("auto_quality", true)) applyQualityStep(0)
                 setStatus(t("কানেক্ট হয়েছে ✅ বাসার ফোনের স্ক্রিন আসছে…",
                     "Connected ✅ Waiting for the home phone screen…"))
             }
@@ -1575,7 +1921,7 @@ class MainActivity : Activity() {
                 addLog(if (hostPresent) "Host online" else "Host offline")
                 if (hostPresent) {
                     if (prefs().getBoolean("bandwidth_saver", false)) applyQualityStep(0)
-                    else if (prefs().getBoolean("auto_quality", true)) applyQualityStep(1)
+                    else if (prefs().getBoolean("auto_quality", true)) applyQualityStep(0)
                 }
             }
             "error" -> {
@@ -1613,7 +1959,22 @@ class MainActivity : Activity() {
                 try { controllerSocket?.close(1000, "auth error") } catch (e: Exception) { /* ignore */ }
                 controllerSocket = null
             }
+            "clipboard" -> {
+                val text = json.optString("text")
+                if (text.isNotEmpty()) {
+                    try {
+                        val clipboard = getSystemService(ClipboardManager::class.java)
+                        clipboard.setPrimaryClip(ClipData.newPlainText("CTH Remote Support", text))
+                        setStatus(t(
+                            "📥 Host clipboard এই ফোনে কপি হয়েছে: ${text.take(80)}",
+                            "📥 Host clipboard copied to this phone: ${text.take(80)}"))
+                    } catch (e: Exception) {
+                        setStatus(t("Clipboard বসানো গেল না।", "Could not set clipboard."))
+                    }
+                }
+            }
             "pong" -> {
+                hostDroppedFrames = json.optLong("dropped", hostDroppedFrames)
                 latencyMs = (System.currentTimeMillis() - json.optLong("t")).coerceAtLeast(0L)
                 lastPongMs = System.currentTimeMillis()
                 latencyHistory.add(latencyMs.toFloat())
@@ -1675,6 +2036,19 @@ class MainActivity : Activity() {
                     }
                     "macro" -> setStatus(t("Host ফোনে খোলা হয়েছে: ${json.optString("name")}",
                         "Opened on host: ${json.optString("name")}"))
+                    "control_error" -> setStatus("⚠️ " + json.optString("error"))
+                    "type_text" -> setStatus(
+                        if (json.optBoolean("ok", false))
+                            t("⌨️ লেখা বসানো হয়েছে ✅", "⌨️ Text typed ✅")
+                        else "⚠️ " + json.optString("error"))
+                    "clipboard_set" -> setStatus(t(
+                        "📋 Host clipboard-এ বসানো হয়েছে ✅",
+                        "📋 Set on host clipboard ✅"))
+                    "mute" -> setStatus(
+                        if (json.optBoolean("muted", false))
+                            t("🔇 Host mute হয়েছে।", "🔇 Host muted.")
+                        else t("🔊 Host unmute হয়েছে।", "🔊 Host unmuted."))
+                    "open_app" -> setStatus(t("অ্যাপ খোলা হয়েছে ✅", "App opened ✅"))
                 }
             }
             "file_offer" -> showControllerFileOffer(json)
@@ -1708,6 +2082,24 @@ class MainActivity : Activity() {
         notifView.text = lines.joinToString("\n")
     }
 
+    private fun showTypeTextDialog() {
+        val input = field(t(
+            "Host ফোনে যে লেখা বসবে (আগে ওই ফোনে লেখার জায়গায় ট্যাপ করুন)",
+            "Text to type on host (tap a text field there first)"))
+        AlertDialog.Builder(this)
+            .setTitle(t("⌨️ লেখা পাঠাও", "⌨️ Type text on host"))
+            .setView(input)
+            .setPositiveButton(t("পাঠাও", "Send")) { _, _ ->
+                val text = input.text.toString()
+                if (text.isNotEmpty()) {
+                    sendControlAction("type_text", JSONObject().put("text", text.take(2000)))
+                    setStatus(t("লেখা পাঠানো হচ্ছে…", "Sending text…"))
+                }
+            }
+            .setNegativeButton(t("বন্ধ", "Close"), null)
+            .show()
+    }
+
     private fun showAppList(apps: JSONArray?) {
         if (apps == null || apps.length() == 0) {
             setStatus(t("Host থেকে কোনো অ্যাপ পাওয়া যায়নি।", "No apps received from host."))
@@ -1720,14 +2112,43 @@ class MainActivity : Activity() {
             labels.add(app.optString("label"))
             packages.add(app.optString("package"))
         }
-        AlertDialog.Builder(this)
+        // Searchable app list: type to filter, tap to launch on host.
+        val container = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val search = field(t("অ্যাপ খুঁজুন…", "Search apps…"))
+        val listView = android.widget.ListView(this)
+        container.addView(search)
+        container.addView(listView)
+        var shown = labels.indices.toList()
+        val adapter = android.widget.ArrayAdapter(
+            this, android.R.layout.simple_list_item_1,
+            shown.map { labels[it] }.toMutableList()
+        )
+        listView.adapter = adapter
+        val dialog = AlertDialog.Builder(this)
             .setTitle(t("Host-এ অ্যাপ খোলো", "Open app on host"))
-            .setItems(labels.toTypedArray()) { _, which ->
-                sendControlAction("open_app", JSONObject().put("package", packages[which]))
-                setStatus(t("খুলছে: ${labels[which]}", "Opening: ${labels[which]}"))
-            }
+            .setView(container)
             .setNegativeButton(t("বন্ধ", "Close"), null)
-            .show()
+            .create()
+        listView.setOnItemClickListener { _, _, position, _ ->
+            val idx = shown[position]
+            sendControlAction("open_app", JSONObject().put("package", packages[idx]))
+            setStatus(t("খুলছে: ${labels[idx]}", "Opening: ${labels[idx]}"))
+            dialog.dismiss()
+        }
+        search.addTextChangedListener(object : android.text.TextWatcher {
+            override fun afterTextChanged(editable: android.text.Editable?) {
+                val query = editable?.toString().orEmpty().trim()
+                shown = labels.indices.filter {
+                    query.isEmpty() || labels[it].contains(query, ignoreCase = true)
+                }
+                adapter.clear()
+                adapter.addAll(shown.map { labels[it] })
+                adapter.notifyDataSetChanged()
+            }
+            override fun beforeTextChanged(c: CharSequence?, a: Int, b: Int, d: Int) {}
+            override fun onTextChanged(c: CharSequence?, a: Int, b: Int, d: Int) {}
+        })
+        dialog.show()
     }
 
     // ------------------------------------------------------------------
@@ -1856,7 +2277,7 @@ class MainActivity : Activity() {
     }
 
     private fun sendQualityPreset(fps: Int, quality: Int, maxWidth: Int) {
-        qualityStep = when (maxWidth) { 480 -> 0; 720 -> 1; 960 -> 2; else -> 3 }
+        qualityStep = when (maxWidth) { 640 -> 0; 720 -> 1; else -> 2 }
         fpsField.setText(fps.toString())
         qualityField.setText(quality.toString())
         prefs().edit().putInt("max_width", maxWidth).apply()
@@ -2009,18 +2430,99 @@ class MainActivity : Activity() {
     // Touch control + sending
     // ------------------------------------------------------------------
 
+    private fun resetZoom() {
+        zoomScale = 1f; panX = 0f; panY = 0f
+        screenView.scaleX = 1f; screenView.scaleY = 1f
+        screenView.translationX = 0f; screenView.translationY = 0f
+        setStatus(t("Zoom reset হয়েছে।", "Zoom reset."))
+    }
+
     private fun attachTouchControl() {
         var downX = 0f
         var downY = 0f
+        var lastX = 0f
+        var lastY = 0f
         var downTime = 0L
+        var dragging = false
+        var lastDragSentMs = 0L
+        var twoFingerStartY = 0f
+        var twoFingerLastY = 0f
+        var pinchActive = false
+        val scaleDetector = ScaleGestureDetector(
+            this,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    pinchActive = true
+                    zoomScale = (zoomScale * detector.scaleFactor).coerceIn(1f, 4f)
+                    screenView.scaleX = zoomScale
+                    screenView.scaleY = zoomScale
+                    return true
+                }
+            }
+        )
         screenView.setOnTouchListener { view, event ->
-            val point = toNormalized(view, event.x, event.y) ?: return@setOnTouchListener true
+            scaleDetector.onTouchEvent(event)
+            // Two fingers: pinch zooms locally; vertical drag scrolls host.
+            if (event.pointerCount >= 2) {
+                val avgY = (event.getY(0) + event.getY(1)) / 2f
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_POINTER_DOWN -> {
+                        twoFingerStartY = avgY; twoFingerLastY = avgY
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dy = avgY - twoFingerLastY
+                        if (!pinchActive && kotlin.math.abs(dy) > 24f && view.height > 0) {
+                            // Scroll host content opposite the finger drag.
+                            val frac = (dy / view.height).coerceIn(-0.4f, 0.4f)
+                            sendControlAction(
+                                "swipe",
+                                JSONObject()
+                                    .put("x1", 0.5).put("y1", (0.5f - frac).toDouble())
+                                    .put("x2", 0.5).put("y2", (0.5f + frac).toDouble())
+                                    .put("duration", 120L)
+                            )
+                            twoFingerLastY = avgY
+                        }
+                    }
+                    MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_UP,
+                    MotionEvent.ACTION_CANCEL -> pinchActive = false
+                }
+                return@setOnTouchListener true
+            }
+            // Pan when zoomed in with one finger would fight host drag;
+            // host drag wins (zoom is for viewing, reset to interact).
+            val point = toNormalized(view, event.x, event.y)
+                ?: return@setOnTouchListener true
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downX = point.first; downY = point.second
+                    lastX = point.first; lastY = point.second
                     downTime = System.currentTimeMillis()
+                    dragging = false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val moved = kotlin.math.hypot(
+                        (point.first - downX).toDouble(),
+                        (point.second - downY).toDouble()
+                    )
+                    val now = System.currentTimeMillis()
+                    if (moved > 0.03 && now - lastDragSentMs >= 120L) {
+                        // Live drag segments: host follows the finger.
+                        dragging = true
+                        lastDragSentMs = now
+                        sendControlAction(
+                            "swipe",
+                            JSONObject()
+                                .put("x1", lastX.toDouble()).put("y1", lastY.toDouble())
+                                .put("x2", point.first.toDouble())
+                                .put("y2", point.second.toDouble())
+                                .put("duration", 100L)
+                        )
+                        lastX = point.first; lastY = point.second
+                    }
                 }
                 MotionEvent.ACTION_UP -> {
+                    if (dragging) return@setOnTouchListener true
                     val duration = System.currentTimeMillis() - downTime
                     val moved = kotlin.math.hypot(
                         (point.first - downX).toDouble(),
@@ -2029,17 +2531,20 @@ class MainActivity : Activity() {
                     when {
                         moved < 0.02 && duration >= 500 -> sendControlAction(
                             "longpress",
-                            JSONObject().put("x", point.first.toDouble()).put("y", point.second.toDouble())
+                            JSONObject().put("x", point.first.toDouble())
+                                .put("y", point.second.toDouble())
                         )
                         moved < 0.02 -> sendControlAction(
                             "tap",
-                            JSONObject().put("x", point.first.toDouble()).put("y", point.second.toDouble())
+                            JSONObject().put("x", point.first.toDouble())
+                                .put("y", point.second.toDouble())
                         )
                         else -> sendControlAction(
                             "swipe",
                             JSONObject()
                                 .put("x1", downX.toDouble()).put("y1", downY.toDouble())
-                                .put("x2", point.first.toDouble()).put("y2", point.second.toDouble())
+                                .put("x2", point.first.toDouble())
+                                .put("y2", point.second.toDouble())
                                 .put("duration", duration.coerceIn(80L, 1500L))
                         )
                     }
@@ -2112,12 +2617,18 @@ class MainActivity : Activity() {
             }
             return
         }
-        socket.send(json.toString())
+        if (!socket.send(json.toString()) &&
+            json.optString("type") != "ping"
+        ) {
+            setStatus(t(
+                "পাঠানো গেল না — কানেকশন আটকে আছে, Reconnect চাপুন।",
+                "Could not send — connection stuck, tap Reconnect."))
+        }
     }
 
 
     // ------------------------------------------------------------------
-    // v3.1.0 PRO — all features free, no paywall
+    // v3.2.0 PRO — all features free, no paywall
     // ------------------------------------------------------------------
 
     private fun controllerDisplayName(): String {
@@ -2156,7 +2667,7 @@ class MainActivity : Activity() {
                             AlertDialog.Builder(this)
                                 .setTitle(t("🔄 নতুন আপডেট: v$remoteName", "🔄 Update available: v$remoteName"))
                                 .setMessage(
-                                    t("বর্তমান ভার্সন: v3.1.0\n\n", "Current version: v3.1.0\n\n") + notes
+                                    t("বর্তমান ভার্সন: v3.2.0\n\n", "Current version: v3.2.0\n\n") + notes
                                 )
                                 .setPositiveButton(t("এখনই আপডেট", "Update now")) { _, _ ->
                                     downloadUpdate(apkUrl, remoteName)
@@ -2165,7 +2676,7 @@ class MainActivity : Activity() {
                                 .show()
                             addLog("Update available: v$remoteName")
                         } else if (manual) {
-                            setStatus(t("✅ অ্যাপ আপ-টু-ডেট আছে (v3.1.0)।", "✅ App is up to date (v3.1.0)."))
+                            setStatus(t("✅ অ্যাপ আপ-টু-ডেট আছে (v3.2.0)।", "✅ App is up to date (v3.2.0)."))
                         }
                     }
                 }
@@ -2718,8 +3229,8 @@ class MainActivity : Activity() {
     // ---- Adaptive quality / bandwidth saver / idle ----
     private fun applyQualityStep(step: Int) {
         val presets = listOf(
-            intArrayOf(5, 35, 480), intArrayOf(10, 45, 720),
-            intArrayOf(12, 60, 960), intArrayOf(15, 75, 1080)
+            intArrayOf(8, 35, 640), intArrayOf(10, 45, 720),
+            intArrayOf(12, 60, 960), intArrayOf(12, 60, 960)
         )
         val preset = presets[step.coerceIn(0, 3)]
         sendQualityPreset(preset[0], preset[1], preset[2])
@@ -2733,7 +3244,7 @@ class MainActivity : Activity() {
         val now = System.currentTimeMillis()
         if (now - lastAutoQualityMs < 8000L) return
         when {
-            (latencyMs > 800 || kbNow > 350) && qualityStep > 0 -> {
+            (latencyMs > 600 || kbNow > 250) && qualityStep > 0 -> {
                 lastAutoQualityMs = now
                 applyQualityStep(qualityStep - 1)
                 setStatus(t("🎚 কানেকশন ধীর — quality কমানো হলো যাতে স্ক্রিন আটকে না যায়।",

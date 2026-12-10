@@ -1,6 +1,6 @@
 {
-  "versionCode": 7,
-  "versionName": "3.1.0",
+  "versionCode": 8,
+  "versionName": "3.2.0",
   "apkUrl": "https://github.com/mehebubhasanshimul/cth-remote-support/releases/latest/download/app-debug.apk",
-  "notes": "v3.1.0 — স্থিতি ও গতি ফিক্স: role_taken লুপ বন্ধ (সঠিক PIN-এ পুরোনো কানেকশন বদলে যাবে), স্ক্রিন অনেক দ্রুত (720px/JPEG 45/10 FPS, জমে থাকা ফ্রেম drop), ১ সেকেন্ডে reconnect শুরু, latency graph ও session হিসাব ঠিক।"
+  "notes": "v3.2.0 — নেট কাটা ও স্ক্রিন ডিলে ফিক্স: সার্ভার ঘুম থেকে জাগার সময় ধৈর্য ধরে অপেক্ষা (সার্ভার জাগছে…), নেট ফিরলেই সাথে সাথে reconnect, স্ক্রিন এখন ছোট সাইজে সরাসরি capture (Turbo 640px) তাই অনেক দ্রুত, জমে-থাকা ফ্রেম ফেলে দেওয়া হয়। নতুন কন্ট্রোল: pinch zoom, দুই আঙুল scroll, লেখা পাঠানো (typing), clipboard দুই দিকে, mute, brightness, অ্যাপ খোঁজা, diagnostics (ping/FPS/bitrate/dropped/reconnect)।"
 }
