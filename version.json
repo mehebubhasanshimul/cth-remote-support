@@ -1,6 +1,6 @@
 {
-  "versionCode": 9,
-  "versionName": "3.2.1",
+  "versionCode": 10,
+  "versionName": "3.3.0",
   "apkUrl": "https://github.com/mehebubhasanshimul/cth-remote-support/releases/latest/download/app-debug.apk",
-  "notes": "v3.2.1 — 🏠 CTH Host-এ এক চাপে কানেক্ট: বাসার ফোনে আলাদা CTH Host অ্যাপ চালু থাকলে Controller-এর বড় বাটনে এক চাপেই কানেক্ট হবে, কোড/PIN লিখতে হবে না। Host-এর কোড/PIN বদলে থাকলে আগের মতো হাতে লিখে বা QR স্ক্যান করে কানেক্ট করা যাবে। v3.2.0-র নেট/ডিলে ফিক্স সব আগের মতোই আছে।"
+  "notes": "v3.3.0 — এই অ্যাপ এখন শুধু Controller: আগের Host অপশন সম্পূর্ণ সরিয়ে দেওয়া হয়েছে। অ্যাপ খুললেই Controller স্ক্রিন, উপরে বড় 🏠 CTH Host-এ কানেক্ট করুন বাটন — বাসার ফোনে আলাদা CTH Host অ্যাপ চালু থাকলে এক চাপেই কানেক্ট। কোড/PIN হাতে লেখা, QR স্ক্যান, সেভ করা ডিভাইস আর সব কন্ট্রোল ফিচার আগের মতোই আছে।"
 }

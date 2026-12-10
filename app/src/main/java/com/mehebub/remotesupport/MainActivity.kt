@@ -8,7 +8,6 @@ import android.app.DownloadManager
 import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.content.ComponentName
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -19,7 +18,6 @@ import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.media.projection.MediaProjectionManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -30,7 +28,6 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
-import android.os.PowerManager
 import android.provider.MediaStore
 import android.provider.Settings
 import android.text.InputType
@@ -49,9 +46,6 @@ import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
-import com.google.zxing.BarcodeFormat
-import com.google.zxing.EncodeHintType
-import com.google.zxing.qrcode.QRCodeWriter
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -70,13 +64,11 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.min
 
 /**
- * CTH Remote Support v3.2.1 Pro (all features free) — one APK, two modes, elderly-simple easy mode.
- * Host (home phone): explicit MediaProjection consent, visible foreground
- * service notification, optional auto-minimize to Home after Start.
- * Controller (Mehebub's phone): fullscreen live screen, camera view,
+ * CTH Remote Support v3.3.0 Pro (all features free) — CONTROLLER ONLY.
+ * This app only controls: fullscreen live screen, camera view,
  * notifications panel, full toolbar, file transfer, chat, device info.
- * Nothing is hidden: launcher icon, session notification and Android
- * screen-capture/camera indicators always remain visible.
+ * The home phone runs the separate CTH Host app; there is no Host
+ * mode in this app anymore.
  * Developer: MEHEBUB HASAN SHIMUL
  */
 class MainActivity : Activity() {
@@ -109,10 +101,6 @@ class MainActivity : Activity() {
     private lateinit var passwordField: EditText
     private lateinit var ctrlCodeField: EditText
     private lateinit var ctrlPinField: EditText
-    private var easyHostPanel: LinearLayout? = null
-    private var easyCodeView: TextView? = null
-    private var easyPinView: TextView? = null
-    private var easyQrView: ImageView? = null
     private lateinit var profileNameField: EditText
     private lateinit var fpsField: EditText
     private lateinit var qualityField: EditText
@@ -131,18 +119,13 @@ class MainActivity : Activity() {
     private var dashboardSections = mutableListOf<View>()
     private var controllerCard: LinearLayout? = null
     private var screenFrameIndex = -1
-    private var keepAwakeSwitch: Switch? = null
-    private var autoMinimizeSwitch: Switch? = null
     private var confirmControlSwitch: Switch? = null
-    private var forwardNotifSwitch: Switch? = null
-    private var bootAutoSwitch: Switch? = null
     private var currentTab = 0
     private val tabSections = mutableMapOf<Int, MutableList<View>>()
     private val tabButtons = mutableListOf<Button>()
     private var statusPill: TextView? = null
     // v3.0.0 pro state
     private var dashboardView: TextView? = null
-    private var healthView: TextView? = null
     private var jobView: TextView? = null
     private var latencyGraph: BarGraphView? = null
     private var annotationView: AnnotationView? = null
@@ -243,11 +226,6 @@ class MainActivity : Activity() {
         buildUi()
         loadSettings()
         requestNotificationPermission()
-        HostService.statusListener = { text -> runOnUiThread { setStatus(text) } }
-        HostService.chatListener = { msg -> runOnUiThread { addLog("Chat from controller: $msg") } }
-        HostService.fileOfferListener = { name, size ->
-            runOnUiThread { showHostFileOfferDialog(name, size) }
-        }
         mainHandler.post(statsTicker)
         try {
             if (Build.VERSION.SDK_INT >= 33) {
@@ -259,15 +237,11 @@ class MainActivity : Activity() {
                     IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE))
             }
         } catch (e: Exception) { /* ignore */ }
-        HostService.approvalListener = { name ->
-            runOnUiThread { showApprovalDialog(name) }
-        }
         registerNetworkCallback()
         // First launch: ask for ALL permissions up front (checklist).
         if (!prefs().getBoolean("perm_setup_seen", false)) {
             mainHandler.postDelayed({ showPermissionChecklist(firstLaunch = true) }, 700L)
         }
-        maybeGrantConsent(intent)
         checkForUpdate(manual = false)
     }
 
@@ -275,13 +249,11 @@ class MainActivity : Activity() {
         super.onResume()
         // Returning from a settings page: refresh live permission status.
         refreshPermissionRows()
-        refreshHealthChecklist()
     }
 
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         setIntent(intent)
-        maybeGrantConsent(intent)
     }
 
     /** Net back / Wi-Fi<->mobile: reconnect immediately, skip backoff. */
@@ -317,15 +289,6 @@ class MainActivity : Activity() {
         } catch (e: Exception) { /* timer reconnect still covers it */ }
     }
 
-    private fun maybeGrantConsent(intent: Intent?) {
-        if (intent?.getBooleanExtra("grant_consent", false) == true &&
-            prefs().getBoolean("host_enabled", false)
-        ) {
-            intent.removeExtra("grant_consent")
-            mainHandler.postDelayed({ startHost() }, 400L)
-        }
-    }
-
     override fun onDestroy() {
         try {
             networkCallback?.let {
@@ -334,11 +297,7 @@ class MainActivity : Activity() {
             }
         } catch (e: Exception) { /* ignore */ }
         networkCallback = null
-        HostService.statusListener = null
-        HostService.chatListener = null
-        HostService.fileOfferListener = null
         mainHandler.removeCallbacks(statsTicker)
-        HostService.approvalListener = null
         try { unregisterReceiver(downloadReceiver) } catch (e: Exception) { /* ignore */ }
         cancelControllerReconnect()
         frameExecutor.shutdownNow()
@@ -475,62 +434,19 @@ class MainActivity : Activity() {
         })
         val titleBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         titleBox.addView(label("CTH Remote Support", 24f, true).apply { setPadding(0, 0, 0, 0) })
-        titleBox.addView(smallLabel("v3.2.1 Pro • সব ফিচার ফ্রি • Developer: MEHEBUB HASAN SHIMUL").apply { setPadding(0, dp(2), 0, 0) })
+        titleBox.addView(smallLabel("v3.3.0 Pro • Controller • সব ফিচার ফ্রি • Developer: MEHEBUB HASAN SHIMUL").apply { setPadding(0, dp(2), 0, 0) })
         titleRow.addView(titleBox)
         header.addView(titleRow)
         header.addView(
             smallLabel(
                 t(
-                    "সহজ নিয়ম: বাসার ফোনে বড় সবুজ বাটনে চাপ দিন, কোড আর PIN দেখাবে। অন্য ফোনে ওই কোড আর PIN দিয়ে ঢুকুন।",
-                    "Easy: tap the big green button on the home phone to see its code and PIN, then enter them on the other phone."
+                    "এই অ্যাপ শুধু কন্ট্রোলের জন্য। বাসার ফোনে আলাদা CTH Host অ্যাপ চালু থাকলে নিচের বড় বাটনে এক চাপেই কানেক্ট হবে।",
+                    "This app is controller-only. With the separate CTH Host app running on the home phone, one tap on the big button below connects."
                 )
             )
         )
         section(header)
 
-        // EASY MODE — two huge buttons only. No typing on the host phone.
-        val easyCard = card()
-        easyCard.addView(hugeButton(t("🏠 এই ফোনে সাহায্য নিন (Host)", "🏠 Get help on this phone (Host)")) {
-            showEasyHost()
-        })
-        easyCard.addView(hugeButton(t("🎮 অন্য ফোনে ঢুকুন (Controller)", "🎮 Enter another phone (Controller)")) {
-            selectTab(1)
-            setStatus(t("কোড আর PIN দিয়ে বড় Connect বাটনে চাপ দিন।",
-                "Enter the code and PIN, then tap the big Connect button."))
-        })
-        easyHostPanel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-        }
-        easyHostPanel!!.addView(label(t("এই নম্বর দুটো অন্য ফোনে দিন:", "Give these two numbers to the other phone:"), 18f, true))
-        easyCodeView = label("", 40f, true).apply { gravity = Gravity.CENTER }
-        easyPinView = label("", 40f, true).apply { gravity = Gravity.CENTER }
-        easyHostPanel!!.addView(easyCodeView)
-        easyHostPanel!!.addView(easyPinView)
-        easyQrView = ImageView(this).apply {
-            setBackgroundColor(Color.WHITE)
-            setPadding(dp(12), dp(12), dp(12), dp(12))
-            layoutParams = LinearLayout.LayoutParams(dp(280), dp(280)).apply {
-                gravity = Gravity.CENTER_HORIZONTAL
-                setMargins(0, dp(8), 0, dp(8))
-            }
-            contentDescription = "Pairing QR code"
-        }
-        easyHostPanel!!.addView(easyQrView)
-        easyHostPanel!!.addView(smallLabel(t(
-            "অথবা অন্য ফোনে ‘QR স্ক্যান করুন’ চেপে এই QR স্ক্যান করলেই কানেক্ট হবে।",
-            "Or tap ‘Scan QR’ on the other phone and scan this QR to connect."
-        )).apply { gravity = Gravity.CENTER })
-        easyHostPanel!!.addView(hugeButton(t("▶ শুরু করুন", "▶ Start")) { startHost() })
-        easyHostPanel!!.addView(smallLabel(t(
-            "শুরু চাপলে অনুমতি চাইবে — ‘Start now / এখনই শুরু’ চাপুন। তারপর অ্যাপ নিজে পেছনে চলে যাবে।",
-            "Tap Start, then allow screen sharing. The app then moves to the background by itself."
-        )))
-        easyHostPanel!!.addView(button(t("🔐 নতুন কোড/PIN বানান (পুরোনো QR বাতিল হবে)", "🔐 New code/PIN (old QR stops working)")) {
-            rotatePin()
-        })
-        easyCard.addView(easyHostPanel)
-        section(easyCard)
 
         // Status card
         val statusCard = card()
@@ -560,104 +476,6 @@ class MainActivity : Activity() {
         statsView = smallLabel("")
         statusCard.addView(statsView)
         section(statusCard)
-
-        // PRO DASHBOARD (v3.0.0, free)
-        val proCard = card()
-        proCard.addView(label(t("📊 Pro Dashboard", "📊 Pro Dashboard"), 17f, true))
-        dashboardView = smallLabel("")
-        proCard.addView(dashboardView)
-        proCard.addView(smallLabel(t("Latency graph (সর্বশেষ ৩০ সেকেন্ড)", "Latency graph (last 30s)")))
-        latencyGraph = BarGraphView(this).apply {
-            barColor = accentColor()
-            layoutParams = LinearLayout.LayoutParams(-1, dp(56)).apply { setMargins(0, dp(4), 0, dp(4)) }
-            setBackgroundColor(Color.parseColor("#1F2148"))
-        }
-        proCard.addView(latencyGraph)
-        proCard.addView(buttonRow(
-            rowButton(t("🏓 Ping টেস্ট", "🏓 Ping test")) { startPingTest() },
-            rowButton(t("🔄 আপডেট চেক করুন", "🔄 Check update")) { checkForUpdate(manual = true) }
-        ))
-        section(proCard)
-
-        // HOST HEALTH CHECKLIST (v3.0.0)
-        val healthCard = card()
-        healthCard.addView(label(t("🩺 Host প্রস্তুতি চেকলিস্ট", "🩺 Host readiness checklist"), 17f, true))
-        healthView = smallLabel("")
-        healthCard.addView(healthView)
-        healthCard.addView(buttonRow(
-            rowButton("Accessibility") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
-            rowButton(t("Battery", "Battery")) { requestBatteryUnrestricted() },
-            rowButton(t("Autostart", "Autostart")) { openAutostartSettings() }
-        ))
-        healthCard.addView(buttonRow(
-            rowButton(t("📷 Camera", "📷 Camera")) { requestCameraPermission() },
-            rowButton(t("🔔 Notification", "🔔 Notification")) { openNotificationAccess() },
-            rowButton(t("🔐 Permission", "🔐 Permissions")) { showPermissionChecklist() }
-        ))
-        section(healthCard)
-
-        // Connection / saved devices card
-        val connCard = card()
-        connCard.addView(label(t("🔗 কানেকশন ও সেভ করা ডিভাইস", "🔗 Connection & Saved Devices"), 17f, true))
-        connCard.addView(smallLabel(t("কোড (৬ সংখ্যা)", "Code (6 digits)")))
-        codeField = field("123456", InputType.TYPE_CLASS_NUMBER).apply { textSize = 22f }
-        connCard.addView(codeField)
-        connCard.addView(smallLabel(t("PIN (৪ সংখ্যা)", "PIN (4 digits)")))
-        passwordField = field(
-            "1234",
-            InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
-        ).apply { textSize = 22f }
-        connCard.addView(passwordField)
-        profileNameField = field(t("ডিভাইসের নাম (যেমন: বাসার ফোন)", "Device name (e.g. Home phone)"))
-        connCard.addView(profileNameField)
-        connCard.addView(
-            buttonRow(
-                rowButton(t("💾 ডিভাইস সেভ", "💾 Save device")) { saveProfile() },
-                rowButton(t("📂 সেভ করা ডিভাইস", "📂 Saved devices")) { showProfiles() }
-            )
-        )
-        connCard.addView(button(t("📖 Device Book — খুঁজুন / প্রিয় / এক-ট্যাপে কানেক্ট", "📖 Device Book — search / favorite / one-tap connect")) {
-            showDeviceBook()
-        })
-        section(connCard)
-
-        // Host card
-        val hostCard = card()
-        hostCard.addView(label(t("🏠 HOST — বাসার ফোনে", "🏠 HOST — home phone"), 17f, true))
-        hostCard.addView(button(t("▶ Start Host (consent আসবে)", "▶ Start Host (consent will appear)"), true) { startHost() })
-        hostCard.addView(button(t("⏹ Stop Host", "⏹ Stop Host")) {
-            prefs().edit().putBoolean("host_enabled", false).apply()
-            HostService.stop(this)
-            setStatus(t("Host বন্ধ করা হয়েছে।", "Host stopped."))
-            addLog("Host stopped")
-        })
-        hostCard.addView(
-            buttonRow(
-                rowButton("Accessibility") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
-                rowButton(t("Battery Unrestricted", "Battery Unrestricted")) { requestBatteryUnrestricted() }
-            )
-        )
-        hostCard.addView(
-            buttonRow(
-                rowButton(t("MIUI Autostart", "MIUI Autostart")) { openAutostartSettings() },
-                rowButton(t("📷 Camera permission", "📷 Camera permission")) { requestCameraPermission() }
-            )
-        )
-        hostCard.addView(
-            buttonRow(
-                rowButton(t("🔔 Notification access", "🔔 Notification access")) { openNotificationAccess() },
-                rowButton(t("📁 ফাইল পাঠাও (Host→Controller)", "📁 Send file (Host→Controller)")) { pickFile(REQUEST_FILE_HOST) }
-            )
-        )
-        hostCard.addView(
-            smallLabel(
-                t(
-                    "নোটিফিকেশন ফরওয়ার্ড: Android Settings-এ Notification access দিতে হবে এবং নিচের সেটিং ON করতে হবে (ডিফল্ট OFF)। ON থাকলে এই ফোনের নোটিফিকেশনের অ্যাপ/টাইটেল/টেক্সট/সময় Controller-এ যাবে।",
-                    "Notification forwarding: enable Notification access in Android Settings AND the setting below (default OFF). When ON, this phone's notification app/title/text/time go to the controller."
-                )
-            )
-        )
-        section(hostCard)
 
         // Controller card
         val ctrlCard = card()
@@ -839,7 +657,53 @@ class MainActivity : Activity() {
             )
         )
         ctrlCard.addView(notifView)
-        section(ctrlCard, 1)
+        section(ctrlCard, 0)
+        // Connection / saved devices card
+        val connCard = card()
+        connCard.addView(label(t("🔗 কানেকশন ও সেভ করা ডিভাইস", "🔗 Connection & Saved Devices"), 17f, true))
+        connCard.addView(smallLabel(t("কোড (৬ সংখ্যা)", "Code (6 digits)")))
+        codeField = field("123456", InputType.TYPE_CLASS_NUMBER).apply { textSize = 22f }
+        connCard.addView(codeField)
+        connCard.addView(smallLabel(t("PIN (৪ সংখ্যা)", "PIN (4 digits)")))
+        passwordField = field(
+            "1234",
+            InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+        ).apply { textSize = 22f }
+        connCard.addView(passwordField)
+        profileNameField = field(t("ডিভাইসের নাম (যেমন: বাসার ফোন)", "Device name (e.g. Home phone)"))
+        connCard.addView(profileNameField)
+        connCard.addView(
+            buttonRow(
+                rowButton(t("💾 ডিভাইস সেভ", "💾 Save device")) { saveProfile() },
+                rowButton(t("📂 সেভ করা ডিভাইস", "📂 Saved devices")) { showProfiles() }
+            )
+        )
+        connCard.addView(button(t("📖 Device Book — খুঁজুন / প্রিয় / এক-ট্যাপে কানেক্ট", "📖 Device Book — search / favorite / one-tap connect")) {
+            showDeviceBook()
+        })
+        section(connCard)
+
+        // PRO DASHBOARD (v3.0.0, free)
+        val proCard = card()
+        proCard.addView(label(t("📊 Pro Dashboard", "📊 Pro Dashboard"), 17f, true))
+        dashboardView = smallLabel("")
+        proCard.addView(dashboardView)
+        proCard.addView(smallLabel(t("Latency graph (সর্বশেষ ৩০ সেকেন্ড)", "Latency graph (last 30s)")))
+        latencyGraph = BarGraphView(this).apply {
+            barColor = accentColor()
+            layoutParams = LinearLayout.LayoutParams(-1, dp(56)).apply { setMargins(0, dp(4), 0, dp(4)) }
+            setBackgroundColor(Color.parseColor("#1F2148"))
+        }
+        proCard.addView(latencyGraph)
+        proCard.addView(buttonRow(
+            rowButton(t("🏓 Ping টেস্ট", "🏓 Ping test")) { startPingTest() },
+            rowButton(t("🔄 আপডেট চেক করুন", "🔄 Check update")) { checkForUpdate(manual = true) }
+        ))
+        section(proCard)
+
+
+
+
 
         // Settings card
         val settingsCard = card()
@@ -875,37 +739,13 @@ class MainActivity : Activity() {
         })
 
         val p = prefs()
-        keepAwakeSwitch = switchRow(
-            t("Host keep-awake (wake lock)", "Host keep-awake (wake lock)"),
-            p.getBoolean("keep_awake", true)
-        ) { prefs().edit().putBoolean("keep_awake", it).apply() }
-        settingsCard.addView(keepAwakeSwitch)
-        autoMinimizeSwitch = switchRow(
-            t("Host Start-এর পর অ্যাপ minimize (Home-এ যাবে)", "Auto-minimize host app after Start (goes to Home)"),
-            p.getBoolean("auto_minimize", true)
-        ) { prefs().edit().putBoolean("auto_minimize", it).apply() }
-        settingsCard.addView(autoMinimizeSwitch)
         confirmControlSwitch = switchRow(
             t("কন্ট্রোলের আগে একবার confirm (Controller)", "Confirm once before control (Controller)"),
             p.getBoolean("confirm_control", false)
         ) { prefs().edit().putBoolean("confirm_control", it).apply() }
         settingsCard.addView(confirmControlSwitch)
-        forwardNotifSwitch = switchRow(
-            t("🔔 নোটিফিকেশন Controller-এ পাঠাও (ডিফল্ট OFF)", "🔔 Forward notifications to controller (default OFF)"),
-            p.getBoolean("forward_notifications", false)
-        ) { prefs().edit().putBoolean("forward_notifications", it).apply() }
-        settingsCard.addView(forwardNotifSwitch)
-        bootAutoSwitch = switchRow(
-            t("🔄 Reboot-এর পর auto-connect (Host)", "🔄 Auto-connect after reboot (Host)"),
-            p.getBoolean("boot_auto_connect", true)
-        ) { prefs().edit().putBoolean("boot_auto_connect", it).apply() }
-        settingsCard.addView(bootAutoSwitch)
-        settingsCard.addView(smallLabel(t(
-            "রিবুটের পর Host নিজে relay-তে কানেক্ট হবে (কন্ট্রোল/ক্যামেরা/নোটিফিকেশন চলবে)। স্ক্রিন দেখতে Android-এর consent একবার দিতে হবে — notification-এ ট্যাপ করলেই consent স্ক্রিন আসবে।",
-            "After reboot the host auto-connects to the relay (control/camera/notifications work). Screen view still needs one Android consent tap — tap the notification to grant it."
-        )))
         settingsCard.addView(label(t("⭐ Pro সেটিংস (সব ফ্রি)", "⭐ Pro settings (all free)"), 16f, true))
-        settingsCard.addView(smallLabel(t("বর্তমান ভার্সন: v3.2.1 (9)", "Current version: v3.2.1 (9)")))
+        settingsCard.addView(smallLabel(t("বর্তমান ভার্সন: v3.3.0 (10)", "Current version: v3.3.0 (10)")))
         settingsCard.addView(button(t("🔄 আপডেট চেক করুন (Update Center)", "🔄 Check for update (Update Center)"), true) {
             checkForUpdate(manual = true)
         })
@@ -924,14 +764,6 @@ class MainActivity : Activity() {
             prefs().edit().putBoolean("bandwidth_saver", checked).apply()
             if (checked) applyQualityStep(0)
         })
-        settingsCard.addView(switchRow(
-            t("🛡 Host approval (Controller এলে অনুমতি চাইবে)", "🛡 Host session approval"),
-            p.getBoolean("host_approval", false)
-        ) { prefs().edit().putBoolean("host_approval", it).apply() })
-        settingsCard.addView(smallLabel(t(
-            "Host approval ডিফল্ট OFF, তাই বয়স্কদের সহজ ফ্লো বদলাবে না। ON করলে প্রতিটি নতুন Controller-কে Host ফোনে Approve করতে হবে।",
-            "Host approval is OFF by default so the elderly flow is unchanged. When ON, each new controller must be approved on the host phone."
-        )))
         settingsCard.addView(button("") { cycleIdleDisconnect() }.also { idleButton = it })
         updateIdleButton()
         settingsCard.addView(button(t(
@@ -941,7 +773,7 @@ class MainActivity : Activity() {
             saveSettings()
             setStatus(t("সেটিংস সেভ হয়েছে।", "Settings saved."))
         })
-        section(settingsCard, 2)
+        section(settingsCard, 1)
 
         // History / log card
         val logCard = card()
@@ -956,12 +788,12 @@ class MainActivity : Activity() {
         logCard.addView(
             smallLabel(
                 t(
-                    "নিরাপত্তা: আইকন/notification লুকানো হয় না, Android-এর স্ক্রিন-ক্যাপচার ও ক্যামেরা ইন্ডিকেটর সবসময় দেখা যাবে। যার ফোন, তার সম্মতিতেই Host চালু করো।",
-                    "Safety: icon/notification are never hidden; Android screen-capture and camera indicators always show. Only start Host with the phone owner's consent."
+                    "নিরাপত্তা: বাসার ফোনে CTH Host-এর notification ও Android-এর স্ক্রিন/ক্যামেরা ইন্ডিকেটর সবসময় দেখা যাবে। যার ফোন, তার জানা ও সম্মতিতেই কানেক্ট করুন।",
+                    "Safety: on the home phone, CTH Host's notification and Android screen/camera indicators always show. Only connect with the phone owner's knowledge and consent."
                 )
             )
         )
-        section(logCard, 3)
+        section(logCard, 2)
 
         // REMOTE JOB TOOLS (v3.0.0, free)
         val jobCard = card()
@@ -994,7 +826,7 @@ class MainActivity : Activity() {
             rowButton(t("↗ Audit log share", "↗ Share audit log")) { shareAuditLog() },
             rowButton(t("💾 Audit log সেভ", "💾 Save audit log")) { saveAuditLog() }
         ))
-        section(jobCard, 3)
+        section(jobCard, 2)
 
         val scroll = ScrollView(this).apply {
             setBackgroundColor(Color.parseColor("#0D0E26"))
@@ -1008,7 +840,6 @@ class MainActivity : Activity() {
             elevation = dp(8).toFloat()
         }
         val tabLabels = listOf(
-            "🏠 " + t("হোম", "Home"),
             "🎮 Controller",
             "⚙ " + t("সেটিংস", "Settings"),
             "🕘 " + t("হিস্টরি", "History")
@@ -1033,7 +864,6 @@ class MainActivity : Activity() {
         selectTab(currentTab)
         updateResolutionButton()
         updateAccentButton()
-        refreshHealthChecklist()
         refreshDashboard()
         refreshJobView()
     }
@@ -1041,7 +871,6 @@ class MainActivity : Activity() {
     private fun recreateUi() {
         buildUi()
         loadSettings()
-        HostService.statusListener = { text -> runOnUiThread { setStatus(text) } }
     }
 
     private fun selectTab(tab: Int) {
@@ -1311,53 +1140,6 @@ class MainActivity : Activity() {
             .show()
     }
 
-    // ------------------------------------------------------------------
-    // Host
-    // ------------------------------------------------------------------
-
-    /** Elderly-simple host: reuse saved 6-digit code + 4-digit PIN, or
-     *  generate them once. No typing needed on the host phone. */
-    private fun showEasyHost() {
-        val p = prefs()
-        var code = p.getString("code", "").orEmpty()
-        var pin = p.getString("password", "").orEmpty()
-        val random = java.security.SecureRandom()
-        if (!(code.length == 6 && code.all { it.isDigit() })) {
-            code = String.format(Locale.US, "%06d", random.nextInt(1000000))
-        }
-        if (!(pin.length == 4 && pin.all { it.isDigit() })) {
-            pin = String.format(Locale.US, "%04d", random.nextInt(10000))
-        }
-        codeField.setText(code)
-        passwordField.setText(pin)
-        if (::ctrlCodeField.isInitialized) ctrlCodeField.setText(code)
-        if (::ctrlPinField.isInitialized) ctrlPinField.setText(pin)
-        p.edit().putString("code", code).putString("password", pin).apply()
-        easyCodeView?.text = t("কোড: ", "Code: ") + code
-        easyPinView?.text = "PIN: " + pin
-        easyQrView?.setImageBitmap(makeQrBitmap(code, pin))
-        easyHostPanel?.visibility = View.VISIBLE
-        setStatus(t("কোড আর PIN অন্য ফোনে দিন, তারপর বড় ‘শুরু করুন’ বাটনে চাপ দিন।",
-            "Give the code and PIN to the other phone, then tap the big Start button."))
-    }
-
-    private fun makeQrBitmap(code: String, pin: String): Bitmap? {
-        return try {
-            val payload = "cthremote://pair?code=$code&pin=$pin"
-            val hints = mapOf(EncodeHintType.MARGIN to 2)
-            val matrix = QRCodeWriter().encode(payload, BarcodeFormat.QR_CODE, 640, 640, hints)
-            val bitmap = Bitmap.createBitmap(640, 640, Bitmap.Config.RGB_565)
-            for (x in 0 until 640) {
-                for (y in 0 until 640) {
-                    bitmap.setPixel(x, y, if (matrix.get(x, y)) Color.BLACK else Color.WHITE)
-                }
-            }
-            bitmap
-        } catch (e: Exception) {
-            null
-        }
-    }
-
     private fun startQrScan() {
         try {
             @Suppress("DEPRECATION")
@@ -1384,7 +1166,7 @@ class MainActivity : Activity() {
         if (::ctrlCodeField.isInitialized) ctrlCodeField.setText(code)
         if (::ctrlPinField.isInitialized) ctrlPinField.setText(pin)
         saveSettings()
-        selectTab(1)
+        selectTab(0)
         addLog("QR scanned, auto-connecting")
         setStatus(t("QR পাওয়া গেছে ✅ কানেক্ট হচ্ছে…", "QR found ✅ Connecting…"))
         if (controllerSocket != null || controllerConnecting) {
@@ -1395,52 +1177,10 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun startHost() {
-        if (!validateInputs()) return
-        requestNotificationPermission()
-        val manager = getSystemService(MediaProjectionManager::class.java)
-        @Suppress("DEPRECATION")
-        startActivityForResult(manager.createScreenCaptureIntent(), REQUEST_CAPTURE)
-    }
-
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         when (requestCode) {
-            REQUEST_CAPTURE -> {
-                if (resultCode != RESULT_OK || data == null) {
-                    setStatus(t("Screen-capture consent দেওয়া হয়নি, Host চালু হয়নি।",
-                        "Screen-capture consent not granted; host not started."))
-                    return
-                }
-                HostService.start(
-                    context = this,
-                    resultCode = resultCode,
-                    data = data,
-                    serverUrl = HostService.SERVER_URL,
-                    code = codeField.text.toString().trim(),
-                    password = passwordField.text.toString(),
-                    fps = fpsField.text.toString().toIntOrNull() ?: 8,
-                    quality = qualityField.text.toString().toIntOrNull() ?: 38,
-                    maxWidth = resolution(),
-                    reconnectSec = reconnectField.text.toString().toIntOrNull() ?: 1,
-                    keepAwake = prefs().getBoolean("keep_awake", true)
-                )
-                prefs().edit().putBoolean("host_enabled", true).apply()
-                addLog("Host started")
-                setStatus(t(
-                    "Host চালু হচ্ছে… notification-এ Stop থাকবে।",
-                    "Host starting… Stop is in the notification."
-                ))
-                if (prefs().getBoolean("auto_minimize", true)) {
-                    // App UI goes to Home; session stays visible in notification.
-                    mainHandler.postDelayed({
-                        val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
-                        home.flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                        try { startActivity(home) } catch (e: Exception) { moveTaskToBack(true) }
-                    }, 800L)
-                }
-            }
             REQUEST_QR_SCAN -> {
                 if (resultCode == RESULT_OK) {
                     val text = data?.getStringExtra("qr_text").orEmpty()
@@ -1450,9 +1190,9 @@ class MainActivity : Activity() {
                         "Camera permission denied. Allow it, or type the code/PIN manually."))
                 }
             }
-            REQUEST_FILE_CONTROLLER, REQUEST_FILE_HOST -> {
+            REQUEST_FILE_CONTROLLER -> {
                 if (resultCode != RESULT_OK || data?.data == null) return
-                handlePickedFile(data.data!!, requestCode == REQUEST_FILE_HOST)
+                handlePickedFile(data.data!!)
             }
         }
     }
@@ -1469,16 +1209,6 @@ class MainActivity : Activity() {
     private fun cameraGranted(): Boolean =
         checkSelfPermission(Manifest.permission.CAMERA) ==
             PackageManager.PERMISSION_GRANTED
-
-    private fun notificationAccessGranted(): Boolean {
-        val listeners = Settings.Secure.getString(
-            contentResolver, "enabled_notification_listeners") ?: ""
-        return listeners.contains(packageName)
-    }
-
-    private fun batteryUnrestricted(): Boolean =
-        getSystemService(PowerManager::class.java)
-            .isIgnoringBatteryOptimizations(packageName)
 
     private fun installAppsGranted(): Boolean =
         Build.VERSION.SDK_INT < 26 || packageManager.canRequestPackageInstalls()
@@ -1497,9 +1227,10 @@ class MainActivity : Activity() {
      * camera) are requested by popup; special-access ones Android only
      * grants from Settings, so each row opens the right page and status
      * refreshes on return. Skipping never blocks app use.
-     * Note: this app does not use "display over other apps", so it is
-     * not requested. Screen-capture consent is per-session (Android
-     * rule) and is asked at Host Start.
+     * Controller-only app: only notifications, camera (QR scan) and
+     * install-unknown-apps (in-app update) are relevant here. Host-side
+     * permissions (accessibility, notification access, battery) belong
+     * to the separate CTH Host app on the home phone.
      */
     private fun showPermissionChecklist(firstLaunch: Boolean = false) {
         val container = LinearLayout(this).apply {
@@ -1507,10 +1238,10 @@ class MainActivity : Activity() {
             setPadding(dp(18), dp(8), dp(18), dp(8))
         }
         container.addView(smallLabel(t(
-            "সব permission একবারে দিয়ে রাখলে পরে ঝামেলা হবে না। যেকোনোটা বাদ দিলেও অ্যাপ চলবে। " +
-                "স্ক্রিন শেয়ারের অনুমতি Android-এর নিয়মে Host শুরু করার সময় প্রতিবার চাইবে।",
-            "Granting everything once avoids trouble later. Skipping any item still lets the app run. " +
-                "Screen-share consent is asked at Host start (Android rule).")))
+            "এই Controller অ্যাপের জন্য দরকারি permission এগুলোই। যেকোনোটা বাদ দিলেও অ্যাপ চলবে। " +
+                "বাসার ফোনের permission ওই ফোনের CTH Host অ্যাপে দিতে হবে।",
+            "These are the only permissions this controller app needs. Skipping any item still lets the app run. " +
+                "Home-phone permissions are granted in the CTH Host app on that phone.")))
         val rows = mutableListOf<Pair<TextView, () -> Boolean>>()
         fun row(labelText: String, check: () -> Boolean, action: () -> Unit) {
             val view = label(labelText, 15f).apply {
@@ -1523,20 +1254,8 @@ class MainActivity : Activity() {
         }
         row(t("নোটিফিকেশন (session চলার খবর দেখাতে)", "Notifications (session status)"),
             { notificationGranted() }) { requestNotificationPermission() }
-        row(t("ক্যামেরা (QR স্ক্যান + Host ক্যামেরা)", "Camera (QR scan + host camera)"),
+        row(t("ক্যামেরা (QR স্ক্যানের জন্য)", "Camera (for QR scanning)"),
             { cameraGranted() }) { requestCameraPermission() }
-        row(t("Accessibility — CTH Remote Support Control ON করুন (কন্ট্রোলের জন্য)",
-            "Accessibility — turn ON CTH Remote Support Control (for control)"),
-            { RemoteAccessibilityService.isEnabled() }) {
-            try {
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-            } catch (e: Exception) { openAppSettings() }
-        }
-        row(t("Notification access (Host নোটিফিকেশন পাঠাতে চাইলে)",
-            "Notification access (to forward host notifications)"),
-            { notificationAccessGranted() }) { openNotificationAccess() }
-        row(t("Battery Unrestricted (Host পেছনে চলতে)", "Battery Unrestricted (host in background)"),
-            { batteryUnrestricted() }) { requestBatteryUnrestricted() }
         row(t("অজানা অ্যাপ ইনস্টল (অ্যাপের ভেতর আপডেটের জন্য)",
             "Install unknown apps (for in-app updates)"),
             { installAppsGranted() }) {
@@ -1548,9 +1267,6 @@ class MainActivity : Activity() {
                 } else openAppSettings()
             } catch (e: Exception) { openAppSettings() }
         }
-        row(t("MIUI Autostart ON করুন (Xiaomi ফোনে; অ্যাপ থেকে যাচাই হয় না)",
-            "MIUI Autostart ON (Xiaomi; cannot be verified from app)"),
-            { false }) { openAutostartSettings() }
         permissionRows = rows
         val scroll = ScrollView(this).apply { addView(container) }
         val dialog = AlertDialog.Builder(this)
@@ -1569,8 +1285,8 @@ class MainActivity : Activity() {
                 }
                 prefs().edit().putBoolean("perm_setup_seen", true).apply()
                 setStatus(t(
-                    "বাকি permission-গুলোর জন্য সেটিংস → 🔐 Permission চেকলিস্ট থেকে একটা একটা করে ON করুন।",
-                    "For the rest, open Settings → 🔐 Permission checklist and enable them one by one."))
+                    "ইনস্টল অনুমতির জন্য সেটিংস → 🔐 Permission চেকলিস্ট থেকে ON করুন।",
+                    "For install permission, enable it from Settings → 🔐 Permission checklist."))
             }
             .setNegativeButton(t("পরে করবো", "Later")) { _, _ ->
                 prefs().edit().putBoolean("perm_setup_seen", true).apply()
@@ -1601,67 +1317,15 @@ class MainActivity : Activity() {
         }
         requestPermissions(arrayOf(Manifest.permission.CAMERA), 8)
         setStatus(t(
-            "Camera permission দিলে Controller থেকে front/back ক্যামেরা দেখা যাবে। চলার সময় Android ক্যামেরা ইন্ডিকেটর দেখাবে।",
-            "Grant camera permission to allow front/back camera view from controller. Android shows its camera indicator while streaming."
+            "Camera permission QR স্ক্যানের জন্য লাগবে।",
+            "Camera permission is needed for QR scanning."
         ))
-    }
-
-    private fun openNotificationAccess() {
-        try {
-            startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-            setStatus(t(
-                "তালিকা থেকে CTH Remote Support Notifications ON করো, তারপর সেটিংসে ফরওয়ার্ড ON করো।",
-                "Enable CTH Remote Support Notifications, then turn forwarding ON in Settings."
-            ))
-        } catch (e: Exception) {
-            setStatus(t("Notification access স্ক্রিন খোলা যায়নি।", "Could not open notification access settings."))
-        }
-    }
-
-    private fun requestBatteryUnrestricted() {
-        val power = getSystemService(PowerManager::class.java)
-        if (power.isIgnoringBatteryOptimizations(packageName)) {
-            setStatus(t("Battery already Unrestricted আছে।", "Battery already Unrestricted."))
-            return
-        }
-        try {
-            startActivity(
-                Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                    Uri.parse("package:$packageName"))
-            )
-        } catch (e: Exception) { openAppSettings() }
-    }
-
-    private fun openAutostartSettings() {
-        val miuiIntent = Intent().apply {
-            component = ComponentName(
-                "com.miui.securitycenter",
-                "com.miui.permcenter.autostart.AutoStartManagementActivity"
-            )
-        }
-        try {
-            startActivity(miuiIntent)
-            setStatus(t("তালিকা থেকে CTH Remote Support-এর Autostart ON করো।",
-                "Turn ON Autostart for CTH Remote Support."))
-        } catch (e: Exception) {
-            openAppSettings()
-        }
     }
 
     private fun openAppSettings() {
         startActivity(
             Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
         )
-    }
-
-    private fun showHostFileOfferDialog(name: String, size: Long) {
-        AlertDialog.Builder(this)
-            .setTitle(t("ফাইল আসছে", "Incoming file"))
-            .setMessage("$name (${size / 1024} KB)\n" +
-                t("Accept করলে Downloads-এ সেভ হবে।", "Accept to save to Downloads."))
-            .setPositiveButton(t("Accept", "Accept")) { _, _ -> HostService.instance?.acceptIncomingFile() }
-            .setNegativeButton(t("Reject", "Reject")) { _, _ -> HostService.instance?.rejectIncomingFile() }
-            .show()
     }
 
     // ------------------------------------------------------------------
@@ -1775,7 +1439,7 @@ class MainActivity : Activity() {
             val wakeGeneration = controllerGeneration
             Thread {
                 try {
-                    val healthUrl = HostService.SERVER_URL
+                    val healthUrl = SERVER_URL
                         .replaceFirst("wss://", "https://")
                         .replaceFirst("ws://", "http://") + "/health"
                     wakeClient.newCall(Request.Builder().url(healthUrl).build())
@@ -1799,7 +1463,7 @@ class MainActivity : Activity() {
         if (controllerConnecting || controllerSocket != null) return
         controllerConnecting = true
         val myGeneration = ++controllerGeneration
-        val request = Request.Builder().url(HostService.SERVER_URL).build()
+        val request = Request.Builder().url(SERVER_URL).build()
         setStatus(t("কানেক্ট হচ্ছে…", "Connecting…"))
         controllerSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
@@ -1819,7 +1483,7 @@ class MainActivity : Activity() {
                 if (data.isEmpty()) return
                 // First byte: 1 = screen frame, 2 = camera frame.
                 val kind = data[0]
-                val jpeg = if (kind == HostService.FRAME_SCREEN || kind == HostService.FRAME_CAMERA)
+                val jpeg = if (kind == FRAME_SCREEN || kind == FRAME_CAMERA)
                     data.copyOfRange(1, data.size) else data
                 framesThisSecond++
                 bytesThisSecond += data.size
@@ -1873,7 +1537,7 @@ class MainActivity : Activity() {
                         BitmapFactory.decodeByteArray(frame.second, 0, frame.second.size)
                     } catch (e: Exception) { null } ?: continue
                     runOnUiThread {
-                        if (frame.first == HostService.FRAME_CAMERA) {
+                        if (frame.first == FRAME_CAMERA) {
                             cameraView.setImageBitmap(bitmap)
                             showCameraView(true)
                         } else {
@@ -1946,8 +1610,8 @@ class MainActivity : Activity() {
                 hostPresent = json.optBoolean("present", false)
                 setStatus(
                     if (hostPresent) t("বাসার ফোন কানেক্ট আছে ✅ স্ক্রিন দেখা যাচ্ছে।", "Home phone connected ✅")
-                    else t("বাসার ফোন এখনো চালু হয়নি। ওই ফোনে ‘শুরু করুন’ চাপতে বলুন।",
-                        "Home phone not started yet. Ask them to tap Start.")
+                    else t("বাসার ফোন এখনো চালু হয়নি। ওই ফোনে CTH Host অ্যাপ খুলতে বলুন।",
+                        "Home phone not started yet. Ask them to open the CTH Host app.")
                 )
                 addLog(if (hostPresent) "Host online" else "Host offline")
                 if (hostPresent) {
@@ -2280,15 +1944,14 @@ class MainActivity : Activity() {
     private fun sendChat() {
         val text = chatField.text.toString().trim()
         if (text.isEmpty()) return
-        chatField.setText("")
-        if (HostService.isRunning && HostService.instance != null) {
-            HostService.instance?.sendChatToController(text)
-            addLog("Chat to controller: $text")
-            setStatus(t("মেসেজ পাঠানো হয়েছে Controller-এ।", "Message sent to controller."))
-        } else {
-            sendRaw(JSONObject().put("type", "chat").put("text", text.take(500)))
-            addLog("Chat to host: $text")
+        if (controllerSocket == null || !hostPresent) {
+            setStatus(t("বাসার ফোন কানেক্ট নেই — আগে কানেক্ট করুন, তারপর মেসেজ পাঠান।",
+                "Home phone not connected — connect first, then send the message."))
+            return
         }
+        chatField.setText("")
+        sendRaw(JSONObject().put("type", "chat").put("text", text.take(500)))
+        addLog("Chat to host: $text")
     }
 
     private fun showClipboardDialog() {
@@ -2335,7 +1998,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun handlePickedFile(uri: Uri, fromHost: Boolean) {
+    private fun handlePickedFile(uri: Uri) {
         Thread {
             try {
                 var name = "file.bin"
@@ -2348,33 +2011,29 @@ class MainActivity : Activity() {
                 val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
                     ?: throw Exception("cannot read file")
                 runOnUiThread {
-                    if (bytes.size > HostService.MAX_FILE_BYTES) {
+                    if (bytes.size > MAX_FILE_BYTES) {
                         setStatus(t(
-                            "ফাইল বড় (সর্বোচ্চ ${HostService.MAX_FILE_BYTES / 1024} KB)।",
-                            "File too large (max ${HostService.MAX_FILE_BYTES / 1024} KB)."
+                            "ফাইল বড় (সর্বোচ্চ ${MAX_FILE_BYTES / 1024} KB)।",
+                            "File too large (max ${MAX_FILE_BYTES / 1024} KB)."
                         ))
                         return@runOnUiThread
                     }
-                    if (fromHost) {
-                        val host = HostService.instance
-                        if (host == null || !HostService.isRunning) {
-                            setStatus(t("আগে Host চালু করো।", "Start Host first."))
-                        } else {
-                            host.offerFileToController(name, bytes)
-                        }
-                    } else {
-                        outgoingFileId = "c" + System.currentTimeMillis()
-                        outgoingBytes = bytes
-                        outgoingName = name
-                        sendRaw(
-                            JSONObject().put("type", "file_offer").put("id", outgoingFileId)
-                                .put("name", name).put("size", bytes.size)
-                        )
-                        setStatus(t(
-                            "Host-এর Accept-এর অপেক্ষা: $name",
-                            "Waiting for host to accept: $name"
-                        ))
+                    if (controllerSocket == null || !hostPresent) {
+                        setStatus(t("বাসার ফোন কানেক্ট নেই — আগে কানেক্ট করুন, তারপর ফাইল পাঠান।",
+                            "Home phone not connected — connect first, then send the file."))
+                        return@runOnUiThread
                     }
+                    outgoingFileId = "c" + System.currentTimeMillis()
+                    outgoingBytes = bytes
+                    outgoingName = name
+                    sendRaw(
+                        JSONObject().put("type", "file_offer").put("id", outgoingFileId)
+                            .put("name", name).put("size", bytes.size)
+                    )
+                    setStatus(t(
+                        "Host-এর Accept-এর অপেক্ষা: $name",
+                        "Waiting for host to accept: $name"
+                    ))
                 }
             } catch (e: Exception) {
                 runOnUiThread { setStatus(t("ফাইল পড়া যায়নি।", "Could not read file.")) }
@@ -2386,14 +2045,14 @@ class MainActivity : Activity() {
         val id = json.optString("id")
         val name = json.optString("name").substringAfterLast('/').take(120)
         val size = json.optLong("size", 0L)
-        if (id.isEmpty() || name.isEmpty() || size <= 0 || size > HostService.MAX_FILE_BYTES) {
+        if (id.isEmpty() || name.isEmpty() || size <= 0 || size > MAX_FILE_BYTES) {
             sendRaw(JSONObject().put("type", "file_reject").put("id", id))
             return
         }
         incomingFileId = id
         incomingFileName = name
         incomingChunks.clear()
-        incomingExpected = ((size + HostService.CHUNK_BYTES - 1) / HostService.CHUNK_BYTES).toInt()
+        incomingExpected = ((size + CHUNK_BYTES - 1) / CHUNK_BYTES).toInt()
         AlertDialog.Builder(this)
             .setTitle(t("ফাইল আসছে Host থেকে", "Incoming file from host"))
             .setMessage("$name (${size / 1024} KB)\n" +
@@ -2440,7 +2099,7 @@ class MainActivity : Activity() {
             var seq = 0
             var offset = 0
             while (offset < bytes.size) {
-                val end = min(bytes.size, offset + HostService.CHUNK_BYTES)
+                val end = min(bytes.size, offset + CHUNK_BYTES)
                 sendRaw(
                     JSONObject().put("type", "file_chunk").put("id", id).put("seq", seq)
                         .put("data", Base64.encodeToString(
@@ -2609,6 +2268,14 @@ class MainActivity : Activity() {
     }
 
     private fun sendControlAction(action: String, extra: JSONObject) {
+        if (controllerSocket != null && !hostPresent) {
+            // Relay drops messages with no peer; tell the user in Bengali
+            // instead of silently doing nothing.
+            setStatus(t(
+                "বাসার ফোন এখনো কানেক্ট হয়নি — ওই ফোনে CTH Host চালু আছে কিনা দেখুন।",
+                "Home phone is not connected yet — check CTH Host is running there."))
+            return
+        }
         if (prefs().getBoolean("confirm_control", false) && !controlConfirmed) {
             AlertDialog.Builder(this)
                 .setTitle(t("কন্ট্রোল শুরু করবে?", "Start controlling?"))
@@ -2673,7 +2340,7 @@ class MainActivity : Activity() {
         val info = packageManager.getPackageInfo(packageName, 0)
         if (Build.VERSION.SDK_INT >= 28) info.longVersionCode
         else info.versionCode.toLong()
-    } catch (e: Exception) { 7L }
+    } catch (e: Exception) { 10L }
 
     // ---- Update Center ----
     private fun checkForUpdate(manual: Boolean) {
@@ -2698,7 +2365,7 @@ class MainActivity : Activity() {
                             AlertDialog.Builder(this)
                                 .setTitle(t("🔄 নতুন আপডেট: v$remoteName", "🔄 Update available: v$remoteName"))
                                 .setMessage(
-                                    t("বর্তমান ভার্সন: v3.2.1\n\n", "Current version: v3.2.1\n\n") + notes
+                                    t("বর্তমান ভার্সন: v3.3.0\n\n", "Current version: v3.3.0\n\n") + notes
                                 )
                                 .setPositiveButton(t("এখনই আপডেট", "Update now")) { _, _ ->
                                     downloadUpdate(apkUrl, remoteName)
@@ -2707,7 +2374,7 @@ class MainActivity : Activity() {
                                 .show()
                             addLog("Update available: v$remoteName")
                         } else if (manual) {
-                            setStatus(t("✅ অ্যাপ আপ-টু-ডেট আছে (v3.2.1)।", "✅ App is up to date (v3.2.1)."))
+                            setStatus(t("✅ অ্যাপ আপ-টু-ডেট আছে (v3.3.0)।", "✅ App is up to date (v3.3.0)."))
                         }
                     }
                 }
@@ -2843,24 +2510,6 @@ class MainActivity : Activity() {
         }
     }
 
-    // ---- Host health checklist ----
-    private fun refreshHealthChecklist() {
-        val view = healthView ?: return
-        val power = getSystemService(PowerManager::class.java)
-        val batteryOk = power.isIgnoringBatteryOptimizations(packageName)
-        val cameraOk = checkSelfPermission(Manifest.permission.CAMERA) ==
-            PackageManager.PERMISSION_GRANTED
-        val listeners = Settings.Secure.getString(contentResolver, "enabled_notification_listeners") ?: ""
-        val notifOk = listeners.contains(packageName)
-        fun mark(ok: Boolean) = if (ok) "✅" else "❌"
-        view.text =
-            "${mark(RemoteAccessibilityService.isEnabled())} Accessibility (কন্ট্রোলের জন্য)\n" +
-            "${mark(batteryOk)} Battery Unrestricted\n" +
-            "ℹ️ MIUI Autostart — Settings-এ গিয়ে ON করুন (অ্যাপ থেকে যাচাই হয় না)\n" +
-            "${mark(cameraOk)} Camera permission (ক্যামেরা দেখতে চাইলে)\n" +
-            "${mark(notifOk)} Notification access (নোটিফিকেশন পাঠাতে চাইলে)"
-    }
-
     // ---- Device Book ----
     private fun deviceNamesSorted(): List<String> {
         val profiles = profilesJson()
@@ -2953,7 +2602,7 @@ class MainActivity : Activity() {
                 when (which) {
                     0 -> {
                         if (loadDevice(name)) {
-                            selectTab(1)
+                            selectTab(0)
                             if (controllerSocket != null || controllerConnecting) {
                                 disconnectController()
                                 connectController()
@@ -3315,59 +2964,21 @@ class MainActivity : Activity() {
         }
     }
 
-    // ---- Security pro ----
-    private fun rotatePin() {
-        AlertDialog.Builder(this)
-            .setTitle(t("🔐 নতুন কোড/PIN বানাবেন?", "🔐 Create new code/PIN?"))
-            .setMessage(t(
-                "পুরোনো কোড, PIN আর QR আর কাজ করবে না। Host চললে Stop করে নতুন কোড দিয়ে আবার শুরু করতে হবে।",
-                "The old code, PIN and QR will stop working. If Host is running, Stop it and start again with the new code."))
-            .setPositiveButton(t("হ্যাঁ, নতুন বানান", "Yes, rotate")) { _, _ ->
-                val random = java.security.SecureRandom()
-                val code = String.format(Locale.US, "%06d", random.nextInt(1000000))
-                val pin = String.format(Locale.US, "%04d", random.nextInt(10000))
-                prefs().edit().putString("code", code).putString("password", pin).apply()
-                codeField.setText(code)
-                passwordField.setText(pin)
-                if (::ctrlCodeField.isInitialized) ctrlCodeField.setText(code)
-                if (::ctrlPinField.isInitialized) ctrlPinField.setText(pin)
-                easyCodeView?.text = t("কোড: ", "Code: ") + code
-                easyPinView?.text = "PIN: " + pin
-                easyQrView?.setImageBitmap(makeQrBitmap(code, pin))
-                easyHostPanel?.visibility = View.VISIBLE
-                addLog("Code/PIN rotated")
-                setStatus(t("✅ নতুন কোড/PIN তৈরি। পুরোনো QR বাতিল — নতুন QR স্ক্যান করুন।",
-                    "✅ New code/PIN created. Old QR is invalid — scan the new QR."))
-            }
-            .setNegativeButton(t("না", "No"), null)
-            .show()
-    }
-
-    private fun showApprovalDialog(controllerName: String) {
-        AlertDialog.Builder(this)
-            .setTitle(t("🛡 কানেকশনের অনুমতি", "🛡 Connection approval"))
-            .setMessage(t(
-                "‘$controllerName’ এই ফোনে কানেক্ট হতে চায়। অনুমতি দিলে সে স্ক্রিন দেখতে ও কন্ট্রোল করতে পারবে।",
-                "‘$controllerName’ wants to connect to this phone. If approved, they can view and control the screen."))
-            .setPositiveButton(t("✅ অনুমতি দিন", "✅ Approve")) { _, _ ->
-                HostService.instance?.approveController()
-            }
-            .setNegativeButton(t("❌ না", "❌ Reject")) { _, _ ->
-                HostService.instance?.rejectController()
-            }
-            .show()
-    }
-
     private fun sendMacro(name: String) {
         sendControlAction("macro", JSONObject().put("name", name))
         setStatus(t("Host ফোনে খোলা হচ্ছে: $name", "Opening on host: $name"))
     }
 
     companion object {
-        private const val REQUEST_CAPTURE = 42
         private const val REQUEST_FILE_CONTROLLER = 43
-        private const val REQUEST_FILE_HOST = 44
         private const val REQUEST_QR_SCAN = 45
+        // Relay + frame/file protocol constants (must match CTH Host app
+        // and server/server.js whitelist).
+        private const val SERVER_URL = "wss://cth-remote-support-relay.onrender.com"
+        private const val FRAME_SCREEN: Byte = 1
+        private const val FRAME_CAMERA: Byte = 2
+        private const val MAX_FILE_BYTES = 1024 * 1024
+        private const val CHUNK_BYTES = 48 * 1024
         private const val UPDATE_VERSION_URL =
             "https://raw.githubusercontent.com/mehebubhasanshimul/cth-remote-support/main/version.json"
     }
