@@ -1,6 +1,6 @@
 {
-  "versionCode": 8,
-  "versionName": "3.2.0",
+  "versionCode": 9,
+  "versionName": "3.2.1",
   "apkUrl": "https://github.com/mehebubhasanshimul/cth-remote-support/releases/latest/download/app-debug.apk",
-  "notes": "v3.2.0 — নেট কাটা ও স্ক্রিন ডিলে ফিক্স: সার্ভার ঘুম থেকে জাগার সময় ধৈর্য ধরে অপেক্ষা (সার্ভার জাগছে…), নেট ফিরলেই সাথে সাথে reconnect, স্ক্রিন এখন ছোট সাইজে সরাসরি capture (Turbo 640px) তাই অনেক দ্রুত, জমে-থাকা ফ্রেম ফেলে দেওয়া হয়। নতুন কন্ট্রোল: pinch zoom, দুই আঙুল scroll, লেখা পাঠানো (typing), clipboard দুই দিকে, mute, brightness, অ্যাপ খোঁজা, diagnostics (ping/FPS/bitrate/dropped/reconnect)।"
+  "notes": "v3.2.1 — 🏠 CTH Host-এ এক চাপে কানেক্ট: বাসার ফোনে আলাদা CTH Host অ্যাপ চালু থাকলে Controller-এর বড় বাটনে এক চাপেই কানেক্ট হবে, কোড/PIN লিখতে হবে না। Host-এর কোড/PIN বদলে থাকলে আগের মতো হাতে লিখে বা QR স্ক্যান করে কানেক্ট করা যাবে। v3.2.0-র নেট/ডিলে ফিক্স সব আগের মতোই আছে।"
 }

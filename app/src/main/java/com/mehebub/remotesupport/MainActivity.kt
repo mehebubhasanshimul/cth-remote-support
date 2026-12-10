@@ -70,7 +70,7 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.min
 
 /**
- * CTH Remote Support v3.2.0 Pro (all features free) — one APK, two modes, elderly-simple easy mode.
+ * CTH Remote Support v3.2.1 Pro (all features free) — one APK, two modes, elderly-simple easy mode.
  * Host (home phone): explicit MediaProjection consent, visible foreground
  * service notification, optional auto-minimize to Home after Start.
  * Controller (Mehebub's phone): fullscreen live screen, camera view,
@@ -82,6 +82,15 @@ import kotlin.math.min
 class MainActivity : Activity() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    // v3.2.1: CTH Host factory preset for one-tap connect. Kept in code
+    // only — never shown in UI/README/version notes or saved to prefs.
+    private val cthHostPresetCode = "731946"
+    private val cthHostPresetPin = "5824"
+    private var useCthHostPreset = false
+    private fun effectiveCode(): String =
+        if (useCthHostPreset) cthHostPresetCode else codeField.text.toString().trim()
+    private fun effectivePin(): String =
+        if (useCthHostPreset) cthHostPresetPin else passwordField.text.toString()
     // v3.2.0: 70s connect timeout for Render cold-start (was 10s default,
     // which failed every server wake-up = apparent constant disconnects).
     private val client = OkHttpClient.Builder()
@@ -466,7 +475,7 @@ class MainActivity : Activity() {
         })
         val titleBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         titleBox.addView(label("CTH Remote Support", 24f, true).apply { setPadding(0, 0, 0, 0) })
-        titleBox.addView(smallLabel("v3.2.0 Pro • সব ফিচার ফ্রি • Developer: MEHEBUB HASAN SHIMUL").apply { setPadding(0, dp(2), 0, 0) })
+        titleBox.addView(smallLabel("v3.2.1 Pro • সব ফিচার ফ্রি • Developer: MEHEBUB HASAN SHIMUL").apply { setPadding(0, dp(2), 0, 0) })
         titleRow.addView(titleBox)
         header.addView(titleRow)
         header.addView(
@@ -654,6 +663,11 @@ class MainActivity : Activity() {
         val ctrlCard = card()
         controllerCard = ctrlCard
         ctrlCard.addView(label(t("🎮 অন্য ফোনে ঢুকুন", "🎮 Enter another phone"), 20f, true))
+        ctrlCard.addView(hugeButton(t("🏠 CTH Host-এ কানেক্ট করুন", "🏠 Connect to CTH Host")) { connectToCthHost() })
+        ctrlCard.addView(smallLabel(t(
+            "বাসার ফোনে CTH Host অ্যাপ চালু থাকলে এই এক চাপেই কানেক্ট হবে। কোড/PIN বদলে থাকলে নিচে হাতে লিখুন বা QR স্ক্যান করুন।",
+            "One tap connects if the CTH Host app is running on the home phone. If its code/PIN was changed, type them below or scan QR."
+        )))
         ctrlCard.addView(smallLabel(t("বাসার ফোনের কোড (৬ সংখ্যা)", "Home phone code (6 digits)")))
         ctrlCodeField = field("123456", InputType.TYPE_CLASS_NUMBER).apply { textSize = 26f }
         ctrlCard.addView(ctrlCodeField)
@@ -891,7 +905,7 @@ class MainActivity : Activity() {
             "After reboot the host auto-connects to the relay (control/camera/notifications work). Screen view still needs one Android consent tap — tap the notification to grant it."
         )))
         settingsCard.addView(label(t("⭐ Pro সেটিংস (সব ফ্রি)", "⭐ Pro settings (all free)"), 16f, true))
-        settingsCard.addView(smallLabel(t("বর্তমান ভার্সন: v3.2.0 (8)", "Current version: v3.2.0 (8)")))
+        settingsCard.addView(smallLabel(t("বর্তমান ভার্সন: v3.2.1 (9)", "Current version: v3.2.1 (9)")))
         settingsCard.addView(button(t("🔄 আপডেট চেক করুন (Update Center)", "🔄 Check for update (Update Center)"), true) {
             checkForUpdate(manual = true)
         })
@@ -1661,7 +1675,20 @@ class MainActivity : Activity() {
         reconnectDeadlineMs = 0L
     }
 
+    private fun connectToCthHost() {
+        if (controllerSocket != null || controllerConnecting) disconnectController()
+        useCthHostPreset = true
+        setStatus(t("🏠 CTH Host-এ কানেক্ট হচ্ছে…", "🏠 Connecting to CTH Host…"))
+        addLog("One-tap CTH Host connect")
+        connectControllerInternal()
+    }
+
     private fun connectController() {
+        useCthHostPreset = false
+        connectControllerInternal()
+    }
+
+    private fun connectControllerInternal() {
         if (controllerConnecting || controllerSocket != null) {
             setStatus(t("কানেক্ট হচ্ছে… একটু অপেক্ষা করুন।", "Connecting… please wait."))
             return
@@ -1669,14 +1696,16 @@ class MainActivity : Activity() {
         // Manual/QR connect supersedes any pending auto-reconnect so we
         // never end up with two controller sockets racing each other.
         cancelControllerReconnect()
-        // Big Controller fields are the source of truth for connecting.
-        if (::ctrlCodeField.isInitialized && ctrlCodeField.text.toString().isNotBlank()) {
-            codeField.setText(ctrlCodeField.text.toString().trim())
+        if (!useCthHostPreset) {
+            // Big Controller fields are the source of truth for connecting.
+            if (::ctrlCodeField.isInitialized && ctrlCodeField.text.toString().isNotBlank()) {
+                codeField.setText(ctrlCodeField.text.toString().trim())
+            }
+            if (::ctrlPinField.isInitialized && ctrlPinField.text.toString().isNotBlank()) {
+                passwordField.setText(ctrlPinField.text.toString())
+            }
+            if (!validateInputs()) return
         }
-        if (::ctrlPinField.isInitialized && ctrlPinField.text.toString().isNotBlank()) {
-            passwordField.setText(ctrlPinField.text.toString())
-        }
-        if (!validateInputs()) return
         controllerWanted = true
         controllerAuthFailed = false
         controllerAttempt = 0
@@ -1710,13 +1739,15 @@ class MainActivity : Activity() {
     }
 
     private fun reconnectControllerNow() {
-        if (::ctrlCodeField.isInitialized && ctrlCodeField.text.toString().isNotBlank()) {
-            codeField.setText(ctrlCodeField.text.toString().trim())
+        if (!useCthHostPreset) {
+            if (::ctrlCodeField.isInitialized && ctrlCodeField.text.toString().isNotBlank()) {
+                codeField.setText(ctrlCodeField.text.toString().trim())
+            }
+            if (::ctrlPinField.isInitialized && ctrlPinField.text.toString().isNotBlank()) {
+                passwordField.setText(ctrlPinField.text.toString())
+            }
+            if (!validateInputs()) return
         }
-        if (::ctrlPinField.isInitialized && ctrlPinField.text.toString().isNotBlank()) {
-            passwordField.setText(ctrlPinField.text.toString())
-        }
-        if (!validateInputs()) return
         controllerWanted = true
         controllerAuthFailed = false
         controllerAttempt = 0
@@ -1777,8 +1808,8 @@ class MainActivity : Activity() {
                 // auth is what hammered the relay into rate-limiting.
                 ws.send(
                     JSONObject().put("type", "auth").put("role", "controller")
-                        .put("code", codeField.text.toString().trim())
-                        .put("password", passwordField.text.toString()).toString()
+                        .put("code", effectiveCode())
+                        .put("password", effectivePin()).toString()
                 )
             }
 
@@ -1900,7 +1931,7 @@ class MainActivity : Activity() {
                         .putInt("stat_sessions", p.getInt("stat_sessions", 0) + 1)
                         .putLong("stat_last_session", sessionStartMs)
                         .apply()
-                    markDeviceConnected(codeField.text.toString().trim())
+                    markDeviceConnected(effectiveCode())
                 }
                 sendRaw(JSONObject().put("type", "control").put("action", "hello")
                     .put("name", controllerDisplayName()))
@@ -2667,7 +2698,7 @@ class MainActivity : Activity() {
                             AlertDialog.Builder(this)
                                 .setTitle(t("🔄 নতুন আপডেট: v$remoteName", "🔄 Update available: v$remoteName"))
                                 .setMessage(
-                                    t("বর্তমান ভার্সন: v3.2.0\n\n", "Current version: v3.2.0\n\n") + notes
+                                    t("বর্তমান ভার্সন: v3.2.1\n\n", "Current version: v3.2.1\n\n") + notes
                                 )
                                 .setPositiveButton(t("এখনই আপডেট", "Update now")) { _, _ ->
                                     downloadUpdate(apkUrl, remoteName)
@@ -2676,7 +2707,7 @@ class MainActivity : Activity() {
                                 .show()
                             addLog("Update available: v$remoteName")
                         } else if (manual) {
-                            setStatus(t("✅ অ্যাপ আপ-টু-ডেট আছে (v3.2.0)।", "✅ App is up to date (v3.2.0)."))
+                            setStatus(t("✅ অ্যাপ আপ-টু-ডেট আছে (v3.2.1)।", "✅ App is up to date (v3.2.1)."))
                         }
                     }
                 }

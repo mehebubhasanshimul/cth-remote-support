@@ -1,4 +1,4 @@
-# CTH Remote Support v3.2.0 Pro — সহজ রিমোট সাহায্য + রিমোট জব
+# CTH Remote Support v3.2.1 Pro — সহজ রিমোট সাহায্য + রিমোট জব
 
 বয়স্ক মানুষের জন্য সহজ করে বানানো: বাসার ফোনে টাইপ করতে হয় না, শুধু বড় বাটনে চাপ। আর যিনি সাহায্য/রিমোট জব করবেন, তাঁর জন্য সব প্রিমিয়াম ফিচার — **সম্পূর্ণ ফ্রি, কোনো paywall নেই।**
 
@@ -7,6 +7,12 @@ Developer: **MEHEBUB HASAN SHIMUL**
 📥 APK ডাউনলোড: https://github.com/mehebubhasanshimul/cth-remote-support/releases/latest/download/app-debug.apk
 
 🎨 প্রফেশনাল লোগো: গাঢ় নেভি ব্যাজে সবুজ ফোন, signal arcs, হলুদ bolt আর সাদা remote cursor — adaptive icon (circle/squircle সব mask-এ ঠিক থাকবে) এবং অ্যাপের header-এও একই লোগো।
+
+## 🏠 v3.2.1 — CTH Host-এ এক চাপে কানেক্ট
+
+- বাসার ফোনে আলাদা **CTH Host** অ্যাপ চালু থাকলে Controller কার্ডের বড় **🏠 CTH Host-এ কানেক্ট করুন** বাটনে এক চাপেই কানেক্ট হবে — কোড/PIN লিখতে হবে না (factory default ভিতরে সেট করা, স্ক্রিনে দেখা যায় না)।
+- Host অ্যাপে কোড/PIN বদলে থাকলে one-tap কাজ করবে না; তখন আগের মতো কোড/PIN হাতে লিখে **Connect** চাপুন, অথবা QR স্ক্যান করুন।
+- v3.2.0-র সব স্থিতি/গতি ফিক্স (সার্ভার জাগানো, নেট ফিরলে সাথে সাথে reconnect, Turbo capture, diagnostics) আগের মতোই আছে।
 
 ## ⚡ v3.2.0 — নেট কাটা ও স্ক্রিন ডিলে ফিক্স + নতুন কন্ট্রোল
 
